@@ -616,6 +616,34 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
     lines.push(``);
   }
 
+  // ── Host Services ───────────────────────────────────────────────────────
+  if (instance.allHostServices.length > 0) {
+    lines.push(`## Host Services`);
+    lines.push(``);
+    lines.push(
+      `The following services run on the **host machine** and are accessible from`,
+    );
+    lines.push(
+      `inside the container via \`host.docker.internal\`:`,
+    );
+    lines.push(``);
+    for (const svc of instance.allHostServices) {
+      lines.push(`### ${svc.name}`);
+      lines.push(``);
+      lines.push(`- **Type**: ${svc.type}`);
+      lines.push(`- **Command**: \`${svc.start}\``);
+      if (svc.healthCheck) {
+        // Extract port from health check URL for documentation
+        const portMatch = svc.healthCheck.match(/:(\d+)/);
+        if (portMatch) {
+          lines.push(`- **Container URL**: \`http://host.docker.internal:${portMatch[1]}\``);
+        }
+        lines.push(`- **Health check**: \`${svc.healthCheck}\``);
+      }
+      lines.push(``);
+    }
+  }
+
   // ── Networking ──────────────────────────────────────────────────────────
   lines.push(`## Networking`);
   lines.push(``);

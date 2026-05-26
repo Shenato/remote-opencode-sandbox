@@ -886,9 +886,17 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
 
       if (projAgent.toolkitType === "opencode-orchestrator") {
         // ── opencode-orchestrator flow ──
-        // 1. Register the project in the orchestrator's config
-        // 2. Start opencode serve for this project
-        // 3. Run the orchestrator's server.ts as daemon (only when cronEnabled)
+        // 1. Register the project in the orchestrator's config (with env vars)
+        // 2. Switch active project in the orchestrator
+        // 3. Start opencode serve for this project
+        // 4. Run the orchestrator's server.ts as daemon (only when cronEnabled)
+
+        const configFile = `${projAgent.toolkitPath}/data/${projectName}-config.json`;
+        const orchestratorEnv = {
+          ACTIVE_PROJECT: projectName,
+          PROJECT_ROOT: workspacePath,
+          CONFIG_FILE: configFile,
+        };
 
         // Oneshot: register project in orchestrator config
         const registerSvc: ContainerService = {
@@ -903,9 +911,22 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
           workdir: projAgent.toolkitPath,
           type: "oneshot",
           restart: "never",
+          env: orchestratorEnv,
           dependsOn: [tkInstallDep],
         };
         allContainerServices.push(registerSvc);
+
+        // Oneshot: switch active project (project add doesn't auto-switch)
+        const switchSvc: ContainerService = {
+          name: `${projectName}:orchestrator-switch`,
+          command: `bun run ${projAgent.toolkitPath}/src/cli.ts project switch ${projectName}`,
+          workdir: projAgent.toolkitPath,
+          type: "oneshot",
+          restart: "never",
+          env: orchestratorEnv,
+          dependsOn: [`${projectName}:orchestrator-register`],
+        };
+        allContainerServices.push(switchSvc);
 
         // Daemon: opencode serve for this project
         const serveSvc: ContainerService = {
@@ -915,7 +936,7 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
           type: "daemon",
           restart: "always",
           port: projAgent.servePort,
-          dependsOn: [`${projectName}:orchestrator-register`],
+          dependsOn: [`${projectName}:orchestrator-switch`],
         };
         allContainerServices.push(serveSvc);
 
@@ -930,11 +951,7 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
             workdir: projAgent.toolkitPath,
             type: "daemon",
             restart: "always",
-            env: {
-              ACTIVE_PROJECT: projectName,
-              PROJECT_ROOT: workspacePath,
-              CONFIG_FILE: `${projAgent.toolkitPath}/data/${projectName}-config.json`,
-            },
+            env: orchestratorEnv,
             dependsOn: [`${projectName}:opencode-serve`],
           };
           allContainerServices.push(daemonSvc);
