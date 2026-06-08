@@ -507,6 +507,29 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`}`);
   lines.push(``);
 
+  // ── Orphaned LSP process cleanup ────────────────────────────────────
+  lines.push(`# ── Orphaned LSP cleanup (every ${CHROME_CLEANUP_INTERVAL}s) ──`);
+  lines.push(`# bash-language-server processes orphan when opencode run sessions end.`);
+  lines.push(`# They reparent to PID 1 and leak ~60MB each, accumulating over time.`);
+  lines.push(`check_orphaned_lsp() {`);
+  lines.push(`  local killed=0`);
+  lines.push(`  # Find bash-language-server processes whose parent is PID 1 (orphaned)`);
+  lines.push(`  while IFS= read -r pid; do`);
+  lines.push(`    if [ -n "$pid" ]; then`);
+  lines.push(`      local ppid`);
+  lines.push(`      ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')`);
+  lines.push(`      if [ "$ppid" = "1" ]; then`);
+  lines.push(`        kill "$pid" 2>/dev/null || true`);
+  lines.push(`        killed=$((killed + 1))`);
+  lines.push(`      fi`);
+  lines.push(`    fi`);
+  lines.push(`  done < <(pgrep -f "bash-language-server" 2>/dev/null)`);
+  lines.push(`  if (( killed > 0 )); then`);
+  lines.push(`    log "lsp-cleanup" "Killed $killed orphaned LSP process(es), freed ~$((killed * 60))MB"`);
+  lines.push(`  fi`);
+  lines.push(`}`);
+  lines.push(``);
+
   lines.push(`while true; do`);
   lines.push(`  sleep "$WATCHDOG_INTERVAL"`);
   lines.push(`  if $SHUTTING_DOWN; then break; fi`);
@@ -516,6 +539,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`  if (( CHROME_CLEANUP_COUNTER >= CHROME_CLEANUP_EVERY )); then`);
   lines.push(`    CHROME_CLEANUP_COUNTER=0`);
   lines.push(`    check_chrome_zombies`);
+  lines.push(`    check_orphaned_lsp`);
   lines.push(`  fi`);
   lines.push(``);
   lines.push(`  for name in "\${!DAEMON_PIDS[@]}"; do`);
