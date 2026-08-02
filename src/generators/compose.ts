@@ -27,6 +27,41 @@ export function generateCompose(instance: ResolvedInstance): string {
   lines.push(`    restart: unless-stopped`);
   lines.push(``);
 
+  // ── Resource limits ──────────────────────────────────────────────
+  // Cap container memory/PIDs so a runaway or crash-looping opencode serve
+  // daemon can't exhaust host RAM (which surfaces as the OOM killer and
+  // misleading "path does not exist" spawn errors from the bot).
+  //
+  // pids_limit counts THREADS under cgroup v2 — browser automation is very
+  // expensive here (one Cypress process ≈ 160 threads), so this must be
+  // generous or renderers die with pthread_create failures mid-run.
+  const memLimit = instance.docker.memLimit;
+  const memReservation = instance.docker.memReservation;
+  const pidsLimit = instance.docker.pidsLimit;
+  const cpus = instance.docker.cpus;
+  if (memLimit || memReservation || pidsLimit || cpus) {
+    lines.push(`    # Resource guardrails (prevent host OOM from runaway serves)`);
+    if (memLimit) lines.push(`    mem_limit: ${memLimit}`);
+    if (memReservation) lines.push(`    mem_reservation: ${memReservation}`);
+    if (cpus) lines.push(`    cpus: ${cpus}`);
+    if (pidsLimit) {
+      lines.push(`    # NOTE: cgroup v2 counts threads here, not processes.`);
+      lines.push(`    pids_limit: ${pidsLimit}`);
+    }
+    lines.push(``);
+  }
+
+  // ── Shared memory ────────────────────────────────────────────────
+  // Docker's 64MB default for /dev/shm is far too small for Chrome, which is
+  // the only reason --disable-dev-shm-usage is normally needed. Sizing it
+  // properly makes Cypress/Playwright runs faster and far less flaky.
+  const shmSize = instance.docker.shmSize;
+  if (shmSize) {
+    lines.push(`    # Chrome needs real shared memory (Docker defaults to 64MB)`);
+    lines.push(`    shm_size: ${shmSize}`);
+    lines.push(``);
+  }
+
   // ── Env file (secrets) ───────────────────────────────────────────
   lines.push(`    # Secrets (GH_TOKEN, git identity, etc.)`);
   lines.push(`    env_file:`);
@@ -97,7 +132,9 @@ export function generateCompose(instance: ResolvedInstance): string {
 
   // Git credentials (per-project PATs via includeIf)
   lines.push(`      # Git credentials (per-project PATs, read-only)`);
-  lines.push(`      - ./git-credentials:/home/coder/.git-credentials:ro`);
+  lines.push(
+    `      - ./git-credentials:/home/coder/.sandbox/git-credentials:ro`,
+  );
   lines.push(``);
 
   // remote-opencode config (read-write)
@@ -105,10 +142,24 @@ export function generateCompose(instance: ResolvedInstance): string {
   lines.push(`      - \${HOME}/.remote-opencode:/home/coder/.remote-opencode`);
   lines.push(``);
 
-  // OpenCode auth and session data (read-write for token refresh)
-  lines.push(`      # OpenCode auth tokens and session data`);
+  // OpenCode data.
+  //
+  // The container gets its OWN opencode.db via a named volume. Previously the
+  // host's ~/.local/share/opencode was bind-mounted wholesale, which meant the
+  // host's opencode process and up to ~9 in-container opencode processes all
+  // wrote the same SQLite file. Combined with the startup VACUUM (which
+  // rewrites the whole database and corrupts it if interrupted or if another
+  // connection is live) that produced "database disk image is malformed".
+  //
+  // Only the auth directory is shared, read-only, so the container can reuse
+  // host OAuth tokens. The entrypoint copies auth.json in at startup and syncs
+  // refreshed tokens back out via a writable sidecar mount.
+  lines.push(`      # OpenCode data — container-private DB (see host-auth mount below)`);
+  lines.push(`      - opencode-data:/home/coder/.local/share/opencode`);
+  lines.push(``);
+  lines.push(`      # Host OpenCode auth tokens (read-only; copied in at startup)`);
   lines.push(
-    `      - \${HOME}/.local/share/opencode:/home/coder/.local/share/opencode`,
+    `      - \${HOME}/.local/share/opencode:/home/coder/.sandbox/opencode-host:ro`,
   );
   lines.push(``);
 
@@ -134,19 +185,39 @@ export function generateCompose(instance: ResolvedInstance): string {
   );
   lines.push(``);
 
+  // ── Thread-pool caps ─────────────────────────────────────────────
+  // The container sees every host CPU, and Node/libuv, Go (esbuild, supabase
+  // CLI), Rust/rayon (ripgrep) and V8 each size their pools from that number.
+  // On a 22-core host that meant ~1000 threads at idle-to-light load, which
+  // saturated pids_limit and broke Cypress with pthread_create failures.
+  const threadCap = instance.docker.threadPoolCap;
+  if (threadCap) {
+    lines.push(`      # Thread-pool caps (container sees all host CPUs otherwise)`);
+    lines.push(`      - UV_THREADPOOL_SIZE=${threadCap}`);
+    lines.push(`      - GOMAXPROCS=${threadCap}          # esbuild + supabase CLI are Go`);
+    lines.push(`      - RAYON_NUM_THREADS=${threadCap}    # ripgrep and other Rust tools`);
+    lines.push(`      - RUST_MIN_STACK=1048576`);
+    lines.push(`      - NODE_OPTIONS=--max-old-space-size=4096`);
+    lines.push(``);
+  }
+
   // Chrome env vars
   if (instance.docker.installChrome) {
+    // --disable-dev-shm-usage is deliberately absent: shm_size is set above,
+    // so Chrome can use real shared memory instead of falling back to disk.
+    const chromeFlags = [
+      "--no-sandbox",
+      "--disable-gpu",
+      "--renderer-process-limit=4",
+      "--disable-background-timer-throttling",
+    ].join(" ");
     lines.push(`      # Google Chrome`);
     lines.push(`      - CHROME_PATH=/usr/bin/google-chrome-stable`);
     lines.push(
       `      - PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome-stable`,
     );
-    lines.push(
-      `      - CHROME_FLAGS=--no-sandbox --disable-gpu --disable-dev-shm-usage`,
-    );
-    lines.push(
-      `      - PUPPETEER_ARGS=--no-sandbox --disable-gpu --disable-dev-shm-usage`,
-    );
+    lines.push(`      - CHROME_FLAGS=${chromeFlags}`);
+    lines.push(`      - PUPPETEER_ARGS=${chromeFlags}`);
     lines.push(``);
   }
 
@@ -179,13 +250,17 @@ export function generateCompose(instance: ResolvedInstance): string {
 
   // ── tmpfs ────────────────────────────────────────────────────────
   lines.push(`    # tmpfs for Chrome and temp files`);
+  lines.push(`    # Sized generously: Bun standalone executables (opencode) extract`);
+  lines.push(`    # ~4MB .so files here per process; the entrypoint reaps orphans.`);
   lines.push(`    tmpfs:`);
-  lines.push(`      - /tmp:size=512M`);
+  lines.push(`      - /tmp:size=2G`);
   lines.push(`      - /run:size=64M`);
   lines.push(``);
 
   // ── Named volumes ───────────────────────────────────────────────
-  const allNamedVolumes = [...nodeModulesVolumes];
+  // opencode-data holds the container's private opencode.db. Keeping it out of
+  // the host bind mount is what prevents cross-writer SQLite corruption.
+  const allNamedVolumes = [...nodeModulesVolumes, "opencode-data"];
   if (allNamedVolumes.length > 0) {
     lines.push(`volumes:`);
     for (const vol of allNamedVolumes) {

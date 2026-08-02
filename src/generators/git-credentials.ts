@@ -7,7 +7,12 @@ import { CONTAINER_WORKSPACE } from "../constants.ts";
  * Credential file path inside the container for a given project.
  */
 function containerCredPath(projectName: string): string {
-  return `/home/coder/.git-credentials/${projectName}`;
+  // NOTE: intentionally NOT under /home/coder/.git-credentials — that is git's
+  // default credential-store path. A stray `credential.helper = store` (no --file)
+  // written at runtime (e.g. by gh) would collide with our read-only mount there
+  // ("unable to open ...: Is a directory"). Keeping our files under ~/.sandbox
+  // leaves the default path free for git to use harmlessly.
+  return `/home/coder/.sandbox/git-credentials/${projectName}`;
 }
 
 /**

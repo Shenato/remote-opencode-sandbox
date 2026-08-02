@@ -72,6 +72,45 @@ export interface DockerConfig {
   extraPackages: string[];
   /** Custom install steps for arbitrary software (escape hatch for templates) */
   installSteps?: DockerInstallStep[];
+  /**
+   * Hard memory ceiling for the container (docker-compose `mem_limit`),
+   * e.g. "8g". Prevents runaway opencode serve daemons from consuming all
+   * host RAM and triggering the host OOM killer. Defaults to
+   * DEFAULT_CONTAINER_MEM_LIMIT when unset.
+   */
+  memLimit?: string;
+  /**
+   * Soft memory reservation (docker-compose `mem_reservation`), e.g. "4g".
+   * Defaults to DEFAULT_CONTAINER_MEM_RESERVATION when unset.
+   */
+  memReservation?: string;
+  /**
+   * Maximum number of PIDs (docker-compose `pids_limit`). Guards against
+   * process/fork storms. Defaults to DEFAULT_CONTAINER_PIDS_LIMIT when unset.
+   *
+   * IMPORTANT: under cgroup v2 this counts **threads**, not processes. Browser
+   * automation (Cypress/Playwright) costs ~160 threads per run, so this needs
+   * to be several thousand for E2E-heavy projects.
+   */
+  pidsLimit?: number;
+  /**
+   * Size of /dev/shm (docker-compose `shm_size`), e.g. "2gb". Chrome needs
+   * far more than Docker's 64MB default. Defaults to
+   * DEFAULT_CONTAINER_SHM_SIZE when unset.
+   */
+  shmSize?: string;
+  /**
+   * Cap for toolchain thread pools (UV_THREADPOOL_SIZE, GOMAXPROCS,
+   * RAYON_NUM_THREADS, ...). Prevents every tool from sizing its pool to the
+   * host's full CPU count. Defaults to DEFAULT_THREAD_POOL_CAP when unset.
+   */
+  threadPoolCap?: number;
+  /**
+   * Number of CPUs the container may use (docker-compose `cpus`).
+   * Left unset by default — the thread-pool caps address the thread explosion
+   * without throttling actual throughput.
+   */
+  cpus?: number;
 }
 
 /**
@@ -104,6 +143,14 @@ export interface DockerInstallStep {
 export interface ProjectConfig {
   /** Project display name (derived from directory name) */
   name: string;
+  /**
+   * Whether this project is included in the instance build. Defaults to
+   * `true` when unset. Set to `false` to turn a project off without deleting
+   * its config — it is skipped entirely by `listProjectsInInstance()` and so
+   * never gets a workspace clone, container services, or agent daemons in
+   * the generated Dockerfile/compose/entrypoint.
+   */
+  enabled?: boolean;
   /**
    * Absolute path to the project on the host.
    * Required for host-mounted projects (bind mount into container).
@@ -322,8 +369,12 @@ export interface ResolvedProjectAgentConfig {
   servePort: number;
   /** Port for daemon's separate opencode serve (servePort + offset). Only set when cronEnabled. */
   daemonPort?: number;
-  /** Path to the git worktree for daemon agents. Only set when cronEnabled. */
-  worktreePath?: string;
+  /**
+   * Path to the isolated **clone** daemon agents work in. Only set when
+   * cronEnabled. A clone (not a worktree) so the daemon's branch and commit
+   * activity cannot leak into the user's bind-mounted main checkout.
+   */
+  daemonWorkdir?: string;
   cronEnabled: boolean;
   /** Name of this project's toolkit (e.g. "agents-setup" or "opencode-orchestrator") */
   toolkitName: string;

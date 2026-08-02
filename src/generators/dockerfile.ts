@@ -189,10 +189,10 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   lines.push(`    && mkdir -p /home/coder/.local/share/opencode \\`);
 
   lines.push(`    && mkdir -p /home/coder/.remote-opencode \\`);
-  lines.push(`    && mkdir -p /home/coder/.git-credentials \\`);
+  lines.push(`    && mkdir -p /home/coder/.sandbox/git-credentials \\`);
   lines.push(`    && mkdir -p /home/coder/.ssh \\`);
   lines.push(`    && chmod 700 /home/coder/.ssh \\`);
-  lines.push(`    && chown -R coder:coder /home/coder/.config /home/coder/.local /home/coder/.remote-opencode /home/coder/.git-credentials /home/coder/.ssh`);
+  lines.push(`    && chown -R coder:coder /home/coder/.config /home/coder/.local /home/coder/.remote-opencode /home/coder/.sandbox /home/coder/.ssh`);
   lines.push(``);
 
   // Copy opencode.docker.json into the image as fallback
@@ -223,7 +223,7 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   lines.push(`# Git defaults (safe, sensible)`);
   lines.push(`RUN git config --global push.default simple \\`);
   lines.push(`    && git config --global push.autoSetupRemote true \\`);
-  lines.push(`    && git config --global include.path /home/coder/.git-credentials/gitconfig.sandbox`);
+  lines.push(`    && git config --global include.path /home/coder/.sandbox/git-credentials/gitconfig.sandbox`);
   lines.push(``);
 
   lines.push(`WORKDIR /workspace`);

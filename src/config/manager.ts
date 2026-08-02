@@ -42,7 +42,14 @@ import {
   AGENT_DEFAULT_SERVE_PORT_BASE,
   AGENT_DEFAULT_DISCORD_CHANNEL_SUFFIX,
   CONTAINER_WORKTREES_DIR,
+  CONTAINER_AGENT_CLONES_DIR,
+  DAEMON_BRANCH_PREFIX,
   DAEMON_PORT_OFFSET,
+  DEFAULT_CONTAINER_MEM_LIMIT,
+  DEFAULT_CONTAINER_MEM_RESERVATION,
+  DEFAULT_CONTAINER_PIDS_LIMIT,
+  DEFAULT_CONTAINER_SHM_SIZE,
+  DEFAULT_THREAD_POOL_CAP,
 } from "../constants.ts";
 import { loadBuiltinTemplate } from "../templates/index.ts";
 
@@ -173,7 +180,10 @@ export function listProjectsInInstance(instanceName: string): ProjectConfig[] {
       .readdirSync(dir)
       .filter((f) => f.endsWith(".json"))
       .map((f) => readJson<ProjectConfig>(path.join(dir, f)))
-      .filter((c): c is ProjectConfig => c !== null);
+      .filter((c): c is ProjectConfig => c !== null)
+      // Skip disabled projects entirely — no clone, no container services,
+      // no agent daemons. `enabled` defaults to true when unset.
+      .filter((c) => c.enabled !== false);
   } catch {
     return [];
   }
@@ -369,8 +379,8 @@ function resolveAgentTeam(
     resolvedProjects[proj.name] = {
       servePort,
       daemonPort: cronEnabled ? servePort + DAEMON_PORT_OFFSET : undefined,
-      worktreePath: cronEnabled
-        ? `${CONTAINER_WORKTREES_DIR}/${proj.name}`
+      daemonWorkdir: cronEnabled
+        ? `${CONTAINER_AGENT_CLONES_DIR}/${proj.name}`
         : undefined,
       cronEnabled,
       toolkitName: tk.toolkitName,
@@ -416,8 +426,8 @@ function resolveAgentTeam(
       resolvedProjects[repoName] = {
         servePort,
         daemonPort: cronEnabled ? servePort + DAEMON_PORT_OFFSET : undefined,
-        worktreePath: cronEnabled
-          ? `${CONTAINER_WORKTREES_DIR}/${repoName}`
+        daemonWorkdir: cronEnabled
+          ? `${CONTAINER_AGENT_CLONES_DIR}/${repoName}`
           : undefined,
         cronEnabled,
         toolkitName: tk.toolkitName,
@@ -560,6 +570,15 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
       instanceConfig.docker?.installSupabaseCli ?? needsSupabaseCli,
     extraPackages: Array.from(allExtraPackages),
     installSteps: allInstallSteps.length > 0 ? allInstallSteps : undefined,
+    memLimit: instanceConfig.docker?.memLimit ?? DEFAULT_CONTAINER_MEM_LIMIT,
+    memReservation:
+      instanceConfig.docker?.memReservation ??
+      DEFAULT_CONTAINER_MEM_RESERVATION,
+    pidsLimit: instanceConfig.docker?.pidsLimit ?? DEFAULT_CONTAINER_PIDS_LIMIT,
+    shmSize: instanceConfig.docker?.shmSize ?? DEFAULT_CONTAINER_SHM_SIZE,
+    threadPoolCap:
+      instanceConfig.docker?.threadPoolCap ?? DEFAULT_THREAD_POOL_CAP,
+    cpus: instanceConfig.docker?.cpus,
   };
 
   // Merge MCP servers from all layers
@@ -928,17 +947,24 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
         };
         allContainerServices.push(switchSvc);
 
-        // Daemon: opencode serve for this project
-        const serveSvc: ContainerService = {
-          name: `${projectName}:opencode-serve`,
-          command: `opencode serve --port ${projAgent.servePort}`,
-          workdir: workspacePath,
-          type: "daemon",
-          restart: "always",
-          port: projAgent.servePort,
-          dependsOn: [`${projectName}:orchestrator-switch`],
-        };
-        allContainerServices.push(serveSvc);
+        // Daemon: opencode serve for this project — ONLY when cronEnabled.
+        // Interactive Discord work does NOT use this pre-started serve; the
+        // remote-opencode bot spawns its own on-demand serve on a fresh port.
+        // Pre-starting a persistent serve per project is the primary driver of
+        // container memory exhaustion (each opencode serve ≈ 300MB RSS), so we
+        // only start it when a cron server.ts daemon needs to attach to it.
+        if (projAgent.cronEnabled) {
+          const serveSvc: ContainerService = {
+            name: `${projectName}:opencode-serve`,
+            command: `opencode serve --port ${projAgent.servePort}`,
+            workdir: workspacePath,
+            type: "daemon",
+            restart: "always",
+            port: projAgent.servePort,
+            dependsOn: [`${projectName}:orchestrator-switch`],
+          };
+          allContainerServices.push(serveSvc);
+        }
 
         // Daemon: orchestrator server (only when cronEnabled)
         // The server.ts has its own cron schedule — no worktree isolation needed
@@ -971,66 +997,93 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
         };
         allContainerServices.push(initSvc);
 
-        // Daemon: opencode serve for this project
-        const serveSvc: ContainerService = {
-          name: `${projectName}:opencode-serve`,
-          command: `opencode serve --port ${projAgent.servePort}`,
-          workdir: workspacePath,
-          type: "daemon",
-          restart: "always",
-          port: projAgent.servePort,
-          dependsOn: [`${projectName}:agents-init`],
-        };
-        allContainerServices.push(serveSvc);
+        // Daemon: opencode serve for this project — ONLY when cronEnabled.
+        // Interactive Discord work does NOT use this pre-started serve; the
+        // remote-opencode bot spawns its own on-demand serve on a fresh port.
+        // The pre-started serve is only consumed by the kanban slash commands
+        // (opencode run --attach <servePort>), which are part of the cron
+        // workflow. Skipping it for non-cron projects prevents idle serve
+        // daemons (~300MB RSS each) from exhausting container memory.
+        if (projAgent.cronEnabled) {
+          const serveSvc: ContainerService = {
+            name: `${projectName}:opencode-serve`,
+            command: `opencode serve --port ${projAgent.servePort}`,
+            workdir: workspacePath,
+            type: "daemon",
+            restart: "always",
+            port: projAgent.servePort,
+            dependsOn: [`${projectName}:agents-init`],
+          };
+          allContainerServices.push(serveSvc);
+        }
 
         // Daemon: toolkit cron daemon (only when cronEnabled)
-        // Uses git worktree isolation so daemon agents don't conflict with
-        // interactive Discord-prompted work on the same project.
+        //
+        // Daemon agents work in a dedicated CLONE, not a git worktree. A
+        // worktree shares its ref store with the main checkout, so a daemon
+        // could switch branches or land commits that showed up in the user's
+        // bind-mounted working copy (observed in practice). A clone has an
+        // independent ref store and object DB, so daemon git activity is
+        // physically incapable of touching the main checkout.
+        //
+        // The clone's origin is repointed at the real upstream so the daemon
+        // can still push and open PRs.
         if (projAgent.cronEnabled) {
-          const worktreePath = `${CONTAINER_WORKTREES_DIR}/${projectName}`;
+          const clonePath = `${CONTAINER_AGENT_CLONES_DIR}/${projectName}`;
           const daemonPort = projAgent.servePort + DAEMON_PORT_OFFSET;
+          const daemonBranch = `${DAEMON_BRANCH_PREFIX}/${projectName}`;
 
-          // Oneshot: create git worktree (detached HEAD, fresh each container start)
-          const worktreeCreateSvc: ContainerService = {
-            name: `${projectName}:worktree-create`,
-            command: `rm -rf ${worktreePath} && git worktree prune && git worktree add --detach ${worktreePath}`,
+          // Oneshot: clone the project into the agent-clones dir.
+          // Re-cloned each container start so the daemon always begins from the
+          // main checkout's current state. Any stale worktree from an older
+          // build is pruned so the main checkout's .git stays clean.
+          const cloneCreateSvc: ContainerService = {
+            name: `${projectName}:clone-create`,
+            command: [
+              `mkdir -p ${CONTAINER_AGENT_CLONES_DIR}`,
+              // Remove worktrees registered by previous versions of this tool.
+              `(git worktree remove --force ${CONTAINER_WORKTREES_DIR}/${projectName} 2>/dev/null || true)`,
+              `git worktree prune`,
+              `rm -rf ${clonePath}`,
+              `git clone ${workspacePath} ${clonePath}`,
+              // Point origin at the real upstream, not the local source repo.
+              `git -C ${clonePath} remote set-url origin "$(git -C ${workspacePath} remote get-url origin)"`,
+              `git -C ${clonePath} checkout -B ${daemonBranch}`,
+            ].join(" && "),
             workdir: workspacePath,
             type: "oneshot",
             restart: "never",
           };
-          allContainerServices.push(worktreeCreateSvc);
+          allContainerServices.push(cloneCreateSvc);
 
-          // Oneshot: init agent config in worktree (with daemon port)
-          const worktreeInitSvc: ContainerService = {
-            name: `${projectName}:worktree-init`,
+          // Oneshot: init agent config in the clone (with daemon port)
+          const cloneInitSvc: ContainerService = {
+            name: `${projectName}:clone-init`,
             command: `bun run ${projAgent.toolkitSymlinkPath}/bin/cli.ts init --port ${daemonPort} --cronEnabled`,
-            workdir: worktreePath,
+            workdir: clonePath,
             type: "oneshot",
             restart: "never",
-            dependsOn: [
-              `${projectName}:worktree-create`,
-              tkSetupSvc,
-            ],
+            dependsOn: [`${projectName}:clone-create`, tkSetupSvc],
           };
-          allContainerServices.push(worktreeInitSvc);
+          allContainerServices.push(cloneInitSvc);
 
-          // Daemon: opencode serve in worktree (daemon port, separate from main serve)
+          // Daemon: opencode serve in the clone (daemon port, separate from main serve)
           const daemonServeSvc: ContainerService = {
             name: `${projectName}:daemon-serve`,
             command: `opencode serve --port ${daemonPort}`,
-            workdir: worktreePath,
+            workdir: clonePath,
             type: "daemon",
             restart: "always",
             port: daemonPort,
-            dependsOn: [`${projectName}:worktree-init`],
+            dependsOn: [`${projectName}:clone-init`],
           };
           allContainerServices.push(daemonServeSvc);
 
-          // Daemon: toolkit cron daemon (runs from worktree, connects to daemon-serve)
+          // Daemon: toolkit cron daemon (runs from the clone, connects to daemon-serve)
           const daemonSvc: ContainerService = {
             name: `${projectName}:agents-daemon`,
             command: `bun run ${projAgent.toolkitSymlinkPath}/bin/cli.ts daemon --project ${projectName} --port ${daemonPort}`,
-            workdir: worktreePath,
+            workdir: clonePath,
             type: "daemon",
             restart: "always",
             dependsOn: [`${projectName}:daemon-serve`],

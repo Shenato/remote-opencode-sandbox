@@ -1,4 +1,5 @@
 import type { ResolvedInstance } from "../types.ts";
+import { PID_PRESSURE_CRITICAL_PCT } from "../constants.ts";
 
 /**
  * Generate /workspace/AGENTS.md — the environment self-awareness document.
@@ -77,7 +78,70 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
   lines.push(`- **Image**: \`${instance.docker.baseImage}\``);
   lines.push(`- **User**: \`coder\` (UID 1000, non-root)`);
   lines.push(`- **Workspace**: \`/workspace\``);
-  lines.push(`- **Shell**: bash`);
+  lines.push(``);
+
+  // ── Resource Limits ──────────────────────────────────────────────────────
+  // Without this section, agents misdiagnose PID exhaustion as a memory
+  // problem — the failure mode is pthread_create errors and dead renderers,
+  // which looks like OOM but is not.
+  lines.push(`## Resource Limits & Diagnosing Crashes`);
+  lines.push(``);
+  lines.push(`| Limit | Value |`);
+  lines.push(`|-------|-------|`);
+  if (instance.docker.memLimit) {
+    lines.push(`| Memory (hard) | ${instance.docker.memLimit} |`);
+  }
+  if (instance.docker.memReservation) {
+    lines.push(`| Memory (soft) | ${instance.docker.memReservation} |`);
+  }
+  if (instance.docker.pidsLimit) {
+    lines.push(`| PIDs/threads | ${instance.docker.pidsLimit} |`);
+  }
+  if (instance.docker.shmSize) {
+    lines.push(`| /dev/shm | ${instance.docker.shmSize} |`);
+  }
+  lines.push(``);
+  lines.push(
+    `> **\`pids_limit\` counts THREADS, not processes.** This is the single most`,
+  );
+  lines.push(
+    `> misdiagnosed failure in this container. A run showing only ~120 processes`,
+  );
+  lines.push(`> can still be at ~1000 threads.`);
+  lines.push(``);
+  lines.push(`Typical thread costs: one Cypress process ≈ **160 threads**,`);
+  lines.push(
+    `esbuild ≈ 38, ripgrep ≈ 12, each \`opencode\` process ≈ 13–23.`,
+  );
+  lines.push(``);
+  lines.push(`**If a browser/renderer dies with \`pthread_create\` or "Resource`);
+  lines.push(
+    `temporarily unavailable", it is PID exhaustion — NOT memory.** Check first:`,
+  );
+  lines.push(``);
+  lines.push("```bash");
+  lines.push(`cat /sys/fs/cgroup/pids.current   # vs pids.max`);
+  lines.push(`ps -eL --no-headers | wc -l       # live thread count`);
+  lines.push(`ps -eo pid,nlwp,comm --sort=-nlwp | head   # worst offenders`);
+  lines.push("```");
+  lines.push(``);
+  lines.push(
+    `Only check memory (\`/sys/fs/cgroup/memory.current\`) after ruling PIDs out.`,
+  );
+  lines.push(``);
+  lines.push(`Thread pools are capped via \`UV_THREADPOOL_SIZE\`, \`GOMAXPROCS\` and`);
+  lines.push(
+    `\`RAYON_NUM_THREADS\` because the container sees every host CPU. Do not raise`,
+  );
+  lines.push(`these for a whole test suite; prefer running fewer specs per process.`);
+  lines.push(``);
+  lines.push(
+    `The supervisor reaps orphaned Chrome/Cypress/MCP processes automatically and`,
+  );
+  lines.push(
+    `runs an emergency reap above ${PID_PRESSURE_CRITICAL_PCT}% thread usage, but leaked browsers from`,
+  );
+  lines.push(`killed sessions are still the most common cause of pressure.`);
   lines.push(``);
 
   // ── Git Authentication ───────────────────────────────────────────────────
@@ -433,7 +497,7 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
       if (!pa) continue;
       const cronStatus = pa.cronEnabled ? "Yes" : "No";
       const daemonPort = pa.daemonPort ? String(pa.daemonPort) : "—";
-      const worktree = pa.worktreePath ? `\`${pa.worktreePath}\`` : "—";
+      const worktree = pa.daemonWorkdir ? `\`${pa.daemonWorkdir}\`` : "—";
       const intervals = pa.cronEnabled
         ? `${pa.workerIntervalMinutes}m / ${pa.reviewerIntervalMinutes}m`
         : "—";
@@ -448,7 +512,7 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
       if (instance.projects.some((p) => p.name === repoName)) continue;
       const cronStatus = pa.cronEnabled ? "Yes" : "No";
       const daemonPort = pa.daemonPort ? String(pa.daemonPort) : "—";
-      const worktree = pa.worktreePath ? `\`${pa.worktreePath}\`` : "—";
+      const worktree = pa.daemonWorkdir ? `\`${pa.daemonWorkdir}\`` : "—";
       const intervals = pa.cronEnabled
         ? `${pa.workerIntervalMinutes}m / ${pa.reviewerIntervalMinutes}m`
         : "—";
@@ -545,7 +609,7 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
       );
       for (const [name, pa] of cronProjects) {
         lines.push(
-          `| ${name} | \`/workspace/${name}\` | \`${pa.worktreePath}\` | ${pa.servePort} | ${pa.daemonPort} |`,
+          `| ${name} | \`/workspace/${name}\` | \`${pa.daemonWorkdir}\` | ${pa.servePort} | ${pa.daemonPort} |`,
         );
       }
       lines.push(``);

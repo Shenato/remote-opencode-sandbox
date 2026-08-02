@@ -6,6 +6,14 @@ import {
   RAPID_WINDOW,
   BACKOFF_DELAY,
   CHROME_CLEANUP_INTERVAL,
+  DB_MAINTENANCE_INTERVAL,
+  DB_IDLE_CPU_THRESHOLD,
+  DB_IDLE_SAMPLE_MS,
+  DB_SESSION_RETENTION_DAYS,
+  DB_WAL_SIZE_LIMIT_BYTES,
+  PID_PRESSURE_WARN_PCT,
+  PID_PRESSURE_CRITICAL_PCT,
+  ORPHAN_MAX_AGE_MINUTES,
 } from "../constants.ts";
 
 /**
@@ -104,7 +112,30 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   }
   lines.push(``);
 
-  // ── SSH key setup (if configured) ────────────────────────────────
+  // ── OpenCode auth bootstrap ──────────────────────────────────────
+  // The container keeps a PRIVATE opencode.db (named volume) so it never
+  // shares a SQLite file with the host — that sharing, combined with VACUUM,
+  // is what corrupted the database. Auth tokens are still shared: we copy
+  // them in from the read-only host mount at startup.
+  lines.push(`# ── OpenCode auth bootstrap (host tokens -> container) ──`);
+  lines.push(`OPENCODE_DATA_DIR="$HOME/.local/share/opencode"`);
+  lines.push(`OPENCODE_HOST_DIR="$HOME/.sandbox/opencode-host"`);
+  lines.push(`mkdir -p "$OPENCODE_DATA_DIR"`);
+  lines.push(`for _authfile in auth.json mcp-auth.json; do`);
+  lines.push(`  if [ -f "$OPENCODE_HOST_DIR/$_authfile" ]; then`);
+  lines.push(`    if ! cmp -s "$OPENCODE_HOST_DIR/$_authfile" "$OPENCODE_DATA_DIR/$_authfile" 2>/dev/null; then`);
+  lines.push(`      cp "$OPENCODE_HOST_DIR/$_authfile" "$OPENCODE_DATA_DIR/$_authfile" 2>/dev/null || true`);
+  lines.push(`      chmod 600 "$OPENCODE_DATA_DIR/$_authfile" 2>/dev/null || true`);
+  lines.push(`      log "auth" "Synced $_authfile from host"`);
+  lines.push(`    fi`);
+  lines.push(`  fi`);
+  lines.push(`done`);
+  lines.push(``);
+  lines.push(`# Drop stale corrupt-DB backups. A single abandoned 3GB`);
+  lines.push(`# opencode.db.corrupt-* was found wasting disk on the host.`);
+  lines.push(`find "$OPENCODE_DATA_DIR" -maxdepth 1 -name 'opencode.db*.corrupt-*' -mtime +7 -delete 2>/dev/null || true`);
+  lines.push(``);
+
   if (instance.ssh) {
     lines.push(`# ── SSH key setup ──`);
     lines.push(`if [ -f /home/coder/.ssh/id_key ]; then`);
@@ -261,9 +292,13 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   );
   lines.push(`    log "$name" "Completed successfully"`);
   lines.push(`  else`);
-  lines.push(`    log "$name" "FAILED (exit $?)"`);
-  lines.push(`    exit 1`);
+  lines.push(`    local rc=$?`);
+  lines.push(
+    `    log "$name" "FAILED (exit $rc) — continuing so other services can start"`,
+  );
   lines.push(`  fi`);
+  // A failed oneshot must never kill PID 1 (set -e) and crash-loop the whole container.
+  lines.push(`  return 0`);
   lines.push(`}`);
   lines.push(``);
 
@@ -274,7 +309,9 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`  log "$name" "Starting: $cmd (in $workdir)"`);
   lines.push(`  (cd "$workdir" && eval "$cmd") 2>&1 | sed "s/^/[$name] /" &`);
   lines.push(`  DAEMON_PIDS[$name]=$!`);
-  lines.push(`  RESTART_COUNTS[$name]=0`);
+  // Initialize the crash counter only on first start; preserve it across
+  // restarts so restart_daemon's backoff threshold can actually be reached.
+  lines.push(`  RESTART_COUNTS[$name]=\${RESTART_COUNTS[$name]:-0}`);
   lines.push(`  LAST_RESTART_TIMES[$name]=$(date +%s)`);
   lines.push(`  log "$name" "Started (PID \${DAEMON_PIDS[$name]})"`);
   lines.push(`}`);
@@ -379,6 +416,55 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
     lines.push(``);
   }
 
+  // ── OpenCode DB maintenance helper + startup VACUUM ──────────────
+  // Written before the daemons start so the one-time full VACUUM can run while
+  // the DB has no live connections (VACUUM aborts the process otherwise).
+  lines.push(`# ── OpenCode DB maintenance helper ──`);
+  lines.push(`OPENCODE_DB="$HOME/.local/share/opencode/opencode.db"`);
+  lines.push(`DB_MAINT_SCRIPT="$HOME/.sandbox/db-maintenance.ts"`);
+  lines.push(`mkdir -p "$HOME/.sandbox"`);
+  lines.push(`cat > "$DB_MAINT_SCRIPT" <<'OCDBMAINT'`);
+  for (const tsLine of dbMaintenanceScript()) {
+    lines.push(tsLine);
+  }
+  lines.push(`OCDBMAINT`);
+  lines.push(``);
+  // Quarantine a corrupt DB so OpenCode can recreate a clean one. SQLite
+  // cannot repair malformed B-trees in place, and leaving the file present
+  // makes every opencode process fail on connect.
+  lines.push(`quarantine_db() {`);
+  lines.push(`  local stamp`);
+  lines.push(`  stamp=$(date +%Y%m%d-%H%M%S)`);
+  lines.push(`  log "db-maint" "Quarantining corrupt DB -> opencode.db.corrupt-$stamp"`);
+  lines.push(`  mv "$OPENCODE_DB" "$OPENCODE_DB.corrupt-$stamp" 2>/dev/null || true`);
+  lines.push(`  rm -f "$OPENCODE_DB-wal" "$OPENCODE_DB-shm" 2>/dev/null || true`);
+  lines.push(`  # Keep only the two most recent quarantines; these files are huge`);
+  lines.push(`  # (a stray 3GB one was found on the host). Sort by the timestamp in`);
+  lines.push(`  # the FILENAME, not mtime: mv preserves the original file's mtime, so`);
+  lines.push(`  # an mtime sort can delete the quarantine we just created.`);
+  lines.push(`  ls -1 "$OPENCODE_DB".corrupt-* 2>/dev/null | sort -r | tail -n +3 | while IFS= read -r _old; do`);
+  lines.push(`    rm -f "$_old" 2>/dev/null || true`);
+  lines.push(`  done`);
+  lines.push(`}`);
+  lines.push(``);
+  // The startup pass is the ONLY place a VACUUM is safe: the DB is now
+  // container-private (named volume) and no daemon has started yet. The old
+  // code ran VACUUM against a host-shared DB with live writers and killed it
+  // with `timeout`, which is precisely how the file got corrupted.
+  lines.push(`# Startup DB pass: integrity check -> quarantine if corrupt -> prune + VACUUM.`);
+  lines.push(`# Safe here because the DB is container-private and no daemon has started.`);
+  lines.push(`if command -v bun >/dev/null 2>&1 && [ -f "$OPENCODE_DB" ]; then`);
+  lines.push(`  log "db-maint" "Startup DB maintenance (integrity check + full VACUUM)..."`);
+  lines.push(`  _dbout=$(bun "$DB_MAINT_SCRIPT" "$OPENCODE_DB" full 2>&1)`);
+  lines.push(`  _dbrc=$?`);
+  lines.push(`  [ -n "$_dbout" ] && log "db-maint" "$_dbout"`);
+  lines.push(`  # Exit code 2 = integrity_check failed (malformed disk image).`);
+  lines.push(`  if [ "$_dbrc" = "2" ]; then`);
+  lines.push(`    quarantine_db`);
+  lines.push(`  fi`);
+  lines.push(`fi`);
+  lines.push(``);
+
   // ── Start daemon services ────────────────────────────────────────
   if (daemons.length > 0) {
     // Pre-create /tmp/.X11-unix if Xvfb is among the daemons.
@@ -419,16 +505,22 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   }
 
   // ── Wait for opencode serve instances before starting Discord bridge ──
+  // Only cron-enabled projects pre-start a persistent opencode serve. Non-cron
+  // projects rely on the remote-opencode bot spawning a serve on demand, so we
+  // must NOT wait on their servePort (it would block for the full timeout).
   if (instance.agentTeam) {
-    lines.push(`# ── Wait for opencode serve instances ──`);
-    for (const [projName, projAgent] of Object.entries(
-      instance.agentTeam.projects,
-    )) {
-      lines.push(
-        `wait_for_port ${projAgent.servePort} "${projName}:opencode-serve" 60 || true`,
-      );
+    const servedProjects = Object.entries(instance.agentTeam.projects).filter(
+      ([, projAgent]) => projAgent.cronEnabled,
+    );
+    if (servedProjects.length > 0) {
+      lines.push(`# ── Wait for opencode serve instances ──`);
+      for (const [projName, projAgent] of servedProjects) {
+        lines.push(
+          `wait_for_port ${projAgent.servePort} "${projName}:opencode-serve" 60 || true`,
+        );
+      }
+      lines.push(``);
     }
-    lines.push(``);
   }
 
   // ── Always start remote-opencode last ────────────────────────────
@@ -478,6 +570,69 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`DAEMON_RESTART["remote-opencode"]="always"`);
   lines.push(``);
 
+  // ── Orphaned browser / MCP process reaping ─────────────────────────
+  // Measured leak on a live container: 55 processes reparented to PID 1,
+  // including a chrome-devtools MCP server alive for 2h51m. Because
+  // pids_limit counts threads, one leaked Cypress process costs ~160 slots.
+  lines.push(`# ── Orphaned browser/MCP reaping (every ${CHROME_CLEANUP_INTERVAL}s) ──`);
+  lines.push(`# These reparent to PID 1 when an opencode session ends. A live test run`);
+  lines.push(`# keeps its real parent, so ppid==1 plus age is a safe leak signal.`);
+  lines.push(`ORPHAN_MAX_AGE_MIN=${ORPHAN_MAX_AGE_MINUTES}`);
+  lines.push(``);
+  lines.push(`# Elapsed seconds for a PID, via /proc (etimes is not portable here).`);
+  lines.push(`_proc_age_secs() {`);
+  lines.push(`  local pid="$1" secs`);
+  lines.push(`  secs=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')`);
+  lines.push(`  echo "\${secs:-0}"`);
+  lines.push(`}`);
+  lines.push(``);
+  lines.push(`reap_orphans() {`);
+  lines.push(`  local killed=0 pid ppid age`);
+  lines.push(`  # Match the process families that actually leak here.`);
+  lines.push(`  for pid in $(pgrep -f 'chrome-devtools|npm exec chrome|npm exec @playw|Cypress|chrome_crashpad|bash-language-server' 2>/dev/null); do`);
+  lines.push(`    [ -n "$pid" ] || continue`);
+  lines.push(`    ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')`);
+  lines.push(`    [ "$ppid" = "1" ] || continue`);
+  lines.push(`    age=$(_proc_age_secs "$pid")`);
+  lines.push(`    if (( age > ORPHAN_MAX_AGE_MIN * 60 )); then`);
+  lines.push(`      kill -9 "$pid" 2>/dev/null || true`);
+  lines.push(`      killed=$((killed + 1))`);
+  lines.push(`    fi`);
+  lines.push(`  done`);
+  lines.push(`  if (( killed > 0 )); then`);
+  lines.push(`    log "reaper" "Reaped $killed orphaned browser/MCP process(es)"`);
+  lines.push(`  fi`);
+  lines.push(`}`);
+  lines.push(``);
+
+  // ── PID (thread) pressure monitor ──────────────────────────────────
+  lines.push(`# ── PID pressure monitor ──`);
+  lines.push(`# pids_limit counts THREADS under cgroup v2. Cypress alone is ~160 and`);
+  lines.push(`# every toolchain sizes pools to the visible CPU count, so the ceiling`);
+  lines.push(`# arrives far sooner than process counts suggest. Crossing CRITICAL`);
+  lines.push(`# reaps immediately rather than waiting for the next cleanup cycle —`);
+  lines.push(`# this is what prevents pthread_create failures mid test run.`);
+  lines.push(`PID_WARN_PCT=${PID_PRESSURE_WARN_PCT}`);
+  lines.push(`PID_CRIT_PCT=${PID_PRESSURE_CRITICAL_PCT}`);
+  lines.push(``);
+  lines.push(`check_pid_pressure() {`);
+  lines.push(`  local cur max pct`);
+  lines.push(`  cur=$(cat /sys/fs/cgroup/pids.current 2>/dev/null) || return 0`);
+  lines.push(`  max=$(cat /sys/fs/cgroup/pids.max 2>/dev/null) || return 0`);
+  lines.push(`  [ "$max" = "max" ] && return 0`);
+  lines.push(`  [ -n "$cur" ] && [ -n "$max" ] || return 0`);
+  lines.push(`  pct=$(( cur * 100 / max ))`);
+  lines.push(`  if (( pct >= PID_CRIT_PCT )); then`);
+  lines.push(`    log "pid-pressure" "CRITICAL: $cur/$max threads (\${pct}%) — emergency reap"`);
+  lines.push(`    reap_orphans`);
+  lines.push(`    check_chrome_zombies`);
+  lines.push(`  elif (( pct >= PID_WARN_PCT )); then`);
+  lines.push(`    log "pid-pressure" "WARNING: $cur/$max threads (\${pct}%)"`);
+  lines.push(`  fi`);
+  lines.push(`  return 0`);
+  lines.push(`}`);
+  lines.push(``);
+
   // ── Chrome zombie cleanup ──────────────────────────────────────────
   const cleanupCycles = Math.round(CHROME_CLEANUP_INTERVAL / WATCHDOG_INTERVAL);
   lines.push(`# ── Chrome zombie cleanup (every ${CHROME_CLEANUP_INTERVAL}s) ──`);
@@ -486,7 +641,6 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`CHROME_CPU_THRESHOLD=80  # kill chrome renderers using more than this % CPU`);
   lines.push(``);
   lines.push(`check_chrome_zombies() {`);
-  lines.push(`  log "chrome-cleanup" "Checking for runaway Chrome processes..."`);
   lines.push(`  local killed=0`);
   lines.push(`  # Find Chrome renderer processes using excessive CPU`);
   lines.push(`  while IFS= read -r line; do`);
@@ -501,8 +655,6 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`  done < <(ps aux | grep -E 'chrome.*(renderer|gpu-process)' | grep -v grep | awk '{print $2, $3}')`);
   lines.push(`  if (( killed > 0 )); then`);
   lines.push(`    log "chrome-cleanup" "Killed $killed runaway Chrome process(es)"`);
-  lines.push(`  else`);
-  lines.push(`    log "chrome-cleanup" "No runaway Chrome processes found"`);
   lines.push(`  fi`);
   lines.push(`}`);
   lines.push(``);
@@ -530,16 +682,106 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`}`);
   lines.push(``);
 
+  // ── Orphaned /tmp extraction cleanup ────────────────────────────────
+  lines.push(`# ── Orphaned /tmp extraction cleanup (every ${CHROME_CLEANUP_INTERVAL}s) ──`);
+  lines.push(`# Bun standalone executables (opencode) extract ~4MB .so files to /tmp on`);
+  lines.push(`# each start. Crash-loops and many concurrent processes leak orphans that`);
+  lines.push(`# fill the /tmp tmpfs, which corrupts SQLite DBs and blocks all writes.`);
+  lines.push(`check_tmp_leak() {`);
+  lines.push(`  local freed=0 mapped f`);
+  lines.push(`  # .so files currently mapped by a live process must be kept.`);
+  lines.push(`  mapped=$(cat /proc/*/maps 2>/dev/null | grep -oE '/tmp/[.][[:alnum:]]+-[0-9]+[.]so' | sort -u)`);
+  lines.push(`  # Only consider files older than 2 minutes to avoid racing a fresh extraction.`);
+  lines.push(`  while IFS= read -r f; do`);
+  lines.push(`    [ -n "$f" ] || continue`);
+  lines.push(`    if ! grep -qxF "$f" <<< "$mapped"; then`);
+  lines.push(`      rm -f "$f" && freed=$((freed + 1))`);
+  lines.push(`    fi`);
+  lines.push(`  done < <(find /tmp -maxdepth 1 -name '.*-*.so' -mmin +2 2>/dev/null)`);
+  lines.push(`  if (( freed > 0 )); then`);
+  lines.push(`    log "tmp-cleanup" "Removed $freed orphaned Bun temp extraction(s) from /tmp"`);
+  lines.push(`  fi`);
+  lines.push(`}`);
+  lines.push(``);
+
+  // ── OpenCode DB maintenance (idle-gated, runtime) ──────────────────
+  const dbMaintCycles = Math.round(DB_MAINTENANCE_INTERVAL / WATCHDOG_INTERVAL);
+  const dbIdleSampleSec = Math.max(1, Math.round(DB_IDLE_SAMPLE_MS / 1000));
+  lines.push(`# ── OpenCode DB maintenance (attempt every ${DB_MAINTENANCE_INTERVAL}s, only when agents are idle) ──`);
+  lines.push(`# A full VACUUM runs once at startup (before opencode connects). At runtime`);
+  lines.push(`# we only checkpoint the WAL + optimize — safe alongside the live opencode`);
+  lines.push(`# connections — and only when the agents are idle so we add no contention.`);
+  lines.push(`DB_IDLE_CPU_THRESHOLD=${DB_IDLE_CPU_THRESHOLD}`);
+  lines.push(`DB_IDLE_SAMPLE_SEC=${dbIdleSampleSec}`);
+  lines.push(`DB_MAINT_COUNTER=0`);
+  lines.push(`DB_MAINT_EVERY=${dbMaintCycles}`);
+  lines.push(``);
+  lines.push(`# Sum utime+stime CPU ticks of the opencode/agent processes.`);
+  lines.push(`_agent_cpu_ticks() {`);
+  lines.push(`  local total=0 p line rest`);
+  lines.push(`  for p in $(pgrep -f 'opencode serve|bin/cli.ts daemon' 2>/dev/null); do`);
+  lines.push(`    [ -r "/proc/$p/stat" ] || continue`);
+  lines.push(`    line=$(cat "/proc/$p/stat" 2>/dev/null) || continue`);
+  lines.push(`    rest=\${line#*) }`);
+  lines.push(`    # shellcheck disable=SC2086`);
+  lines.push(`    set -- $rest`);
+  lines.push(`    total=$(( total + \${12:-0} + \${13:-0} ))`);
+  lines.push(`  done`);
+  lines.push(`  echo "$total"`);
+  lines.push(`}`);
+  lines.push(``);
+  lines.push(`check_db_maintenance() {`);
+  lines.push(`  command -v bun >/dev/null 2>&1 || return 0`);
+  lines.push(`  [ -f "$OPENCODE_DB" ] || return 0`);
+  lines.push(`  # Sample agent CPU over a short window (bash sleep is reliable; Bun's is not).`);
+  lines.push(`  local t1 t2 delta pct out rc`);
+  lines.push(`  t1=$(_agent_cpu_ticks)`);
+  lines.push(`  sleep "$DB_IDLE_SAMPLE_SEC"`);
+  lines.push(`  t2=$(_agent_cpu_ticks)`);
+  lines.push(`  delta=$(( t2 - t1 ))`);
+  lines.push(`  # USER_HZ=100, so percent = deltaTicks / (100 * window) * 100 = delta / window`);
+  lines.push(`  pct=$(( delta / DB_IDLE_SAMPLE_SEC ))`);
+  lines.push(`  if (( pct > DB_IDLE_CPU_THRESHOLD )); then`);
+  lines.push(`    return 0  # agents active — skip this cycle`);
+  lines.push(`  fi`);
+  lines.push(`  # Runtime pass is "light": checkpoint + prune + optimize only.`);
+  lines.push(`  # VACUUM is never run here — it rewrites the whole file and would`);
+  lines.push(`  # corrupt the DB while opencode holds live connections.`);
+  lines.push(`  out=$(timeout 60 bun "$DB_MAINT_SCRIPT" "$OPENCODE_DB" light 2>&1)`);
+  lines.push(`  rc=$?`);
+  lines.push(`  if [ "$rc" = "2" ]; then`);
+  lines.push(`    log "db-maint" "Corruption detected at runtime — $out"`);
+  lines.push(`    log "db-maint" "Quarantining; opencode will recreate a clean DB on next start."`);
+  lines.push(`    quarantine_db`);
+  lines.push(`  elif [ -n "$out" ]; then`);
+  lines.push(`    log "db-maint" "idle ($pct% CPU) — $out"`);
+  lines.push(`  fi`);
+  lines.push(`  return 0`);
+  lines.push(`}`);
+  lines.push(``);
+
   lines.push(`while true; do`);
   lines.push(`  sleep "$WATCHDOG_INTERVAL"`);
   lines.push(`  if $SHUTTING_DOWN; then break; fi`);
   lines.push(``);
-  lines.push(`  # Chrome zombie cleanup check`);
+  lines.push(`  # PID (thread) pressure — checked every cycle, reaps if critical`);
+  lines.push(`  check_pid_pressure`);
+  lines.push(``);
+  lines.push(`  # Periodic leak cleanup`);
   lines.push(`  CHROME_CLEANUP_COUNTER=$((CHROME_CLEANUP_COUNTER + 1))`);
   lines.push(`  if (( CHROME_CLEANUP_COUNTER >= CHROME_CLEANUP_EVERY )); then`);
   lines.push(`    CHROME_CLEANUP_COUNTER=0`);
   lines.push(`    check_chrome_zombies`);
+  lines.push(`    reap_orphans`);
   lines.push(`    check_orphaned_lsp`);
+  lines.push(`    check_tmp_leak`);
+  lines.push(`  fi`);
+  lines.push(``);
+  lines.push(`  # OpenCode DB maintenance check (idle-gated)`);
+  lines.push(`  DB_MAINT_COUNTER=$((DB_MAINT_COUNTER + 1))`);
+  lines.push(`  if (( DB_MAINT_COUNTER >= DB_MAINT_EVERY )); then`);
+  lines.push(`    DB_MAINT_COUNTER=0`);
+  lines.push(`    check_db_maintenance`);
   lines.push(`  fi`);
   lines.push(``);
   lines.push(`  for name in "\${!DAEMON_PIDS[@]}"; do`);
@@ -558,6 +800,111 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
+
+/**
+ * TypeScript source for the OpenCode DB maintenance helper, written to
+ * $HOME/.sandbox/db-maintenance.ts at container start and run by Bun.
+ *
+ * Pure, synchronous SQLite work (no sleeps, no top-level await — both make Bun
+ * 1.3.12 exit the script early). Args: <dbPath> <mode>.
+ *   - mode "light" (runtime): quick_check + prune + wal_checkpoint(TRUNCATE) +
+ *     optimize. Safe while OpenCode holds live connections. Idle-gating is done
+ *     by the bash caller.
+ *   - mode "full"  (startup): also VACUUM to reclaim space. Only safe when no
+ *     other process has the DB open (VACUUM rewrites the entire file and
+ *     corrupts it if interrupted), so the caller runs it before the opencode
+ *     serve daemons start and never wraps it in `timeout`.
+ *
+ * Exit codes: 0 = ok, 2 = integrity check failed (caller quarantines the DB).
+ *
+ * Size control: the `part` table stores full tool-output blobs and is what
+ * actually makes opencode.db swell. Pruning sessions past the retention window
+ * cascades to message and part via FK ON DELETE CASCADE.
+ *
+ * NOTE: must contain NO backticks and NO ${...} (they would break the JS
+ * template literal); backslashes must be doubled (e.g. "\\n") so they survive
+ * into the quoted bash heredoc verbatim.
+ */
+function dbMaintenanceScript(): string[] {
+  return [
+    `import { Database } from "bun:sqlite";`,
+    `import { existsSync, writeSync } from "node:fs";`,
+    ``,
+    `// Synchronous stdout write: console.log is buffered and can be dropped when`,
+    `// a fast Bun script exits, so write directly to fd 1 to guarantee flush.`,
+    `function out(m: string) { writeSync(1, m + "\\n"); }`,
+    ``,
+    `const dbPath = process.argv[2] || "";`,
+    `const mode = process.argv[3] || "light";`,
+    `const RETENTION_DAYS = ${DB_SESSION_RETENTION_DAYS};`,
+    `const WAL_LIMIT = ${DB_WAL_SIZE_LIMIT_BYTES};`,
+    ``,
+    `if (!dbPath || !existsSync(dbPath)) {`,
+    `  out("db not present yet, skipping");`,
+    `  process.exit(0);`,
+    `}`,
+    ``,
+    `const db = new Database(dbPath, { readwrite: true });`,
+    `db.exec("PRAGMA busy_timeout=8000");`,
+    `// Cap WAL growth: without this the WAL grows unbounded between restarts.`,
+    `db.exec("PRAGMA journal_size_limit=" + WAL_LIMIT);`,
+    ``,
+    `// Integrity gate. quick_check catches malformed B-trees without the full`,
+    `// O(db) cost of integrity_check. A corrupt DB cannot be repaired in place,`,
+    `// so we report and let the caller quarantine it.`,
+    `try {`,
+    `  const row: any = db.query("PRAGMA quick_check(1)").get();`,
+    `  const verdict = String(Object.values(row)[0] ?? "");`,
+    `  if (verdict !== "ok") {`,
+    `    out("INTEGRITY FAILURE: " + verdict);`,
+    `    db.close();`,
+    `    process.exit(2);`,
+    `  }`,
+    `} catch (e: any) {`,
+    `  out("INTEGRITY FAILURE: " + e.message);`,
+    `  try { db.close(); } catch {}`,
+    `  process.exit(2);`,
+    `}`,
+    ``,
+    `function sizeBytes(): number {`,
+    `  const pc: any = db.query("PRAGMA page_count").get();`,
+    `  const ps: any = db.query("PRAGMA page_size").get();`,
+    `  return (Object.values(pc)[0] as number) * (Object.values(ps)[0] as number);`,
+    `}`,
+    `const before = sizeBytes();`,
+    `let pruned = 0;`,
+    `try {`,
+    `  // Retention prune. FKs must be enabled explicitly per connection for`,
+    `  // ON DELETE CASCADE to reach message/part.`,
+    `  //`,
+    `  // Age is derived from the session's newest message. Sessions with no`,
+    `  // messages are never pruned (HAVING count > 0), so a freshly created`,
+    `  // session can't be deleted out from under a live agent.`,
+    `  if (RETENTION_DAYS > 0) {`,
+    `    db.exec("PRAGMA foreign_keys=ON");`,
+    `    const cutoff = Date.now() - RETENTION_DAYS * 86400000;`,
+    `    const stale: any[] = db`,
+    `      .query("SELECT session_id AS sid FROM message GROUP BY session_id HAVING COUNT(*) > 0 AND MAX(time_created) < ?")`,
+    `      .all(cutoff);`,
+    `    const del = db.prepare("DELETE FROM session WHERE id = ?");`,
+    `    const tx = db.transaction((rows: any[]) => {`,
+    `      for (const r of rows) { del.run(r.sid); pruned++; }`,
+    `    });`,
+    `    tx(stale);`,
+    `  }`,
+    `  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");`,
+    `  db.exec("PRAGMA optimize");`,
+    `  if (mode === "full") { db.exec("VACUUM"); }`,
+    `  const after = sizeBytes();`,
+    `  const freedMB = Math.max(0, before - after) / 1e6;`,
+    `  out(mode + " maintenance ok: " + (before / 1e6).toFixed(1) + "MB -> " + (after / 1e6).toFixed(1) + "MB, freed " + freedMB.toFixed(1) + "MB, pruned " + pruned + " session(s)");`,
+    `} catch (e: any) {`,
+    `  out("skipped (db busy): " + e.message);`,
+    `} finally {`,
+    `  db.close();`,
+    `}`,
+  ];
+}
 
 function escapeShell(s: string): string {
   // Escape double quotes and backslashes for embedding in bash double-quoted strings
