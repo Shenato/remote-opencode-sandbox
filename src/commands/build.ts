@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execSync } from "node:child_process";
 import {
   resolveInstance,
@@ -16,7 +17,12 @@ import {
   generateOpenCodeConfig,
   generateGitCredentials,
   generateAgentsMd,
+  generateTailscaleScript,
 } from "../generators/index.ts";
+import {
+  WEB_PASSWORD_ENV,
+  TAILSCALE_AUTHKEY_ENV,
+} from "../constants.ts";
 
 /**
  * Build (generate) all Docker files for an instance.
@@ -31,7 +37,13 @@ export function buildInstance(instanceName: string): {
   success: boolean;
   generatedDir: string;
   error?: string;
+  /** Set when a web UI password was auto-generated on this run (show it once). */
+  generatedWebPassword?: string;
+  /** Set when Tailscale is enabled but no auth key is configured. */
+  missingTailscaleKey?: boolean;
 } {
+  let generatedWebPassword: string | undefined;
+  let missingTailscaleKey = false;
   const resolved = resolveInstance(instanceName);
   const genDir = instanceGeneratedDir(instanceName);
 
@@ -102,6 +114,20 @@ export function buildInstance(instanceName: string): {
   );
   fs.writeFileSync(path.join(genDir, "AGENTS.md"), agentsMd, "utf-8");
 
+  // Tailscale bootstrap script + persistent node state directory
+  if (resolved.web?.tailscaleEnabled) {
+    fs.writeFileSync(
+      path.join(genDir, "tailscale-up.sh"),
+      generateTailscaleScript(resolved),
+      { encoding: "utf-8", mode: 0o755 },
+    );
+    // Pre-create the state dir on the host so Docker doesn't create it as root.
+    const tsStateDir = path.join(genDir, "tailscale-state");
+    if (!fs.existsSync(tsStateDir)) {
+      fs.mkdirSync(tsStateDir, { recursive: true, mode: 0o700 });
+    }
+  }
+
   // Ensure .env exists with at least the global secrets
   const globalConfig = loadGlobalConfig();
   const existingSecrets = loadInstanceSecrets(instanceName);
@@ -137,10 +163,36 @@ export function buildInstance(instanceName: string): {
     secrets["GH_TOKEN"] = globalConfig.defaultGithubPat;
   }
 
+  // ── Web UI secrets ───────────────────────────────────────────────
+  // Precedence: instance secrets.json > global config > auto-generated.
+  // A password is ALWAYS present — opencode serves an unauthenticated server
+  // when OPENCODE_SERVER_PASSWORD is unset, which would be an open remote-code-
+  // execution endpoint on the tailnet. Never leave it blank.
+  if (resolved.web) {
+    if (!secrets[WEB_PASSWORD_ENV] && globalConfig.webPassword) {
+      secrets[WEB_PASSWORD_ENV] = globalConfig.webPassword;
+    }
+    if (!secrets[WEB_PASSWORD_ENV]) {
+      secrets[WEB_PASSWORD_ENV] = crypto.randomBytes(24).toString("base64url");
+      generatedWebPassword = secrets[WEB_PASSWORD_ENV];
+    }
+    if (!secrets[TAILSCALE_AUTHKEY_ENV] && globalConfig.tailscaleAuthKey) {
+      secrets[TAILSCALE_AUTHKEY_ENV] = globalConfig.tailscaleAuthKey;
+    }
+    if (resolved.web.tailscaleEnabled && !secrets[TAILSCALE_AUTHKEY_ENV]) {
+      missingTailscaleKey = true;
+    }
+  }
+
   saveInstanceSecrets(instanceName, secrets);
 
   // Generate per-project git credential files (PATs routed via includeIf)
   generateGitCredentials(projects, globalConfig.defaultGithubPat, genDir, resolved.ssh);
 
-  return { success: true, generatedDir: genDir };
+  return {
+    success: true,
+    generatedDir: genDir,
+    generatedWebPassword,
+    missingTailscaleKey,
+  };
 }

@@ -7,8 +7,14 @@ import {
   listInstances,
   listProjectsInInstance,
   resolveInstance,
+  loadInstanceSecrets,
 } from "../config/manager.ts";
 import { buildInstance } from "./build.ts";
+import {
+  TAILSCALE_SOCKET,
+  WEB_PASSWORD_ENV,
+  TAILSCALE_AUTHKEY_ENV,
+} from "../constants.ts";
 
 /**
  * `sandbox up [--instance]` — Build (if needed) and start the sandbox.
@@ -292,4 +298,106 @@ export function statusCommand(): void {
     }
   }
   console.log("");
+}
+
+/**
+ * `sandbox web [--instance]` — Show how to reach the opencode web UI.
+ *
+ * Prints the tailnet URL, the basic-auth credentials, and the live Tailscale
+ * status. Credentials are read from the generated .env so they never need to
+ * be remembered or stored anywhere else.
+ */
+export function webCommand(options: { instance: string }): void {
+  const instanceName = options.instance;
+  const resolved = resolveInstance(instanceName);
+
+  if (!resolved) {
+    console.log(chalk.red(`Instance "${instanceName}" not found.`));
+    process.exit(1);
+  }
+
+  if (!resolved.web) {
+    console.log(
+      chalk.yellow(`Web access is disabled for instance "${instanceName}".`),
+    );
+    console.log(
+      chalk.dim(
+        `Enable it by removing "web": { "enabled": false } from instance.json.`,
+      ),
+    );
+    return;
+  }
+
+  const web = resolved.web;
+  const secrets = loadInstanceSecrets(instanceName);
+  const containerName = `sandbox-${instanceName}`;
+
+  console.log(chalk.bold(`\nopencode web — instance "${instanceName}"\n`));
+
+  // Resolve the real tailnet DNS name from the running container.
+  let dnsName = "";
+  try {
+    const out = execSync(
+      `docker exec ${containerName} tailscale --socket=${TAILSCALE_SOCKET} status --json 2>/dev/null`,
+      { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const parsed = JSON.parse(out) as { Self?: { DNSName?: string } };
+    dnsName = (parsed.Self?.DNSName ?? "").replace(/\.$/, "");
+  } catch {
+    // Container not running, or Tailscale not up yet.
+  }
+
+  if (dnsName) {
+    console.log(`  ${chalk.bold("URL:")}      ${chalk.cyan(`https://${dnsName}`)}`);
+    if (web.funnel) {
+      console.log(
+        chalk.red(`  ${chalk.bold("Exposure:")} PUBLIC INTERNET (funnel enabled)`),
+      );
+    } else {
+      console.log(`  ${chalk.bold("Exposure:")} tailnet only`);
+    }
+  } else {
+    console.log(
+      chalk.yellow(
+        `  URL:      unavailable — container not running or Tailscale not connected`,
+      ),
+    );
+    console.log(
+      chalk.dim(
+        `            expected: https://${web.tailscaleHostname}.<your-tailnet>.ts.net`,
+      ),
+    );
+    console.log(chalk.dim(`            check: sandbox logs -f | grep tailscale`));
+  }
+
+  console.log(`  ${chalk.bold("Username:")} ${web.username}`);
+  const pw = secrets[WEB_PASSWORD_ENV];
+  console.log(
+    `  ${chalk.bold("Password:")} ${pw ? pw : chalk.red("NOT SET — run: sandbox build")}`,
+  );
+  console.log(
+    chalk.dim(`  Internal: 127.0.0.1:${web.port} (not published to the host)`),
+  );
+
+  if (!secrets[TAILSCALE_AUTHKEY_ENV] && web.tailscaleEnabled) {
+    console.log(
+      chalk.yellow(`\n  No TS_AUTHKEY set — Tailscale cannot authenticate.`),
+    );
+    console.log(
+      chalk.dim(
+        `  Add one to ~/.config/remote-opencode-sandbox/instances/${instanceName}/secrets.json`,
+      ),
+    );
+  }
+
+  console.log(
+    chalk.dim(
+      `\n  On your phone: install the Tailscale app, sign in, then open the URL.`,
+    ),
+  );
+  console.log(
+    chalk.dim(
+      `  Chrome/Safari > "Add to Home Screen" installs it as a standalone app.\n`,
+    ),
+  );
 }

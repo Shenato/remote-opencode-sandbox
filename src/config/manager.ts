@@ -20,6 +20,7 @@ import type {
   ResolvedProjectAgentConfig,
   ResolvedToolkitConfig,
   ToolkitType,
+  ResolvedWebConfig,
 } from "../types.ts";
 import {
   CONFIG_DIR,
@@ -43,6 +44,10 @@ import {
   AGENT_DEFAULT_DISCORD_CHANNEL_SUFFIX,
   CONTAINER_WORKTREES_DIR,
   DAEMON_PORT_OFFSET,
+  CONTAINER_SANDBOX_DIR,
+  WEB_BIND_HOSTNAME,
+  WEB_DEFAULT_PORT,
+  WEB_DEFAULT_USERNAME,
 } from "../constants.ts";
 import { loadBuiltinTemplate } from "../templates/index.ts";
 
@@ -1024,6 +1029,33 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
     }
   }
 
+  // ── Remote web access (opencode web + Tailscale) ─────────────────
+  // Additive: this runs ALONGSIDE the Discord bridge, never replacing it.
+  const web = resolveWebConfig(instanceName, instanceConfig);
+  if (web) {
+    // Tailscale bootstrap (daemon + login + serve in one supervised unit).
+    if (web.tailscaleEnabled) {
+      allContainerServices.push({
+        name: "web:tailscale",
+        command: `bash ${CONTAINER_SANDBOX_DIR}/tailscale-up.sh`,
+        workdir: CONTAINER_WORKSPACE,
+        type: "daemon",
+        restart: "always",
+      });
+    }
+
+    // The web UI itself. Bound to loopback ONLY — never published to the host
+    // and never reachable on the Docker network. Tailscale is the only ingress.
+    allContainerServices.push({
+      name: "web:opencode-web",
+      command: `opencode web --hostname ${WEB_BIND_HOSTNAME} --port ${web.port}`,
+      workdir: CONTAINER_WORKSPACE,
+      type: "daemon",
+      restart: "always",
+      port: web.port,
+    });
+  }
+
   return {
     name: instanceName,
     projects: resolvedProjects,
@@ -1038,5 +1070,33 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
     ssh,
     extraRepos,
     agentTeam,
+    web,
+  };
+}
+
+/**
+ * Resolve web access config by merging instance settings over defaults.
+ * Returns undefined when web access is explicitly disabled.
+ */
+function resolveWebConfig(
+  instanceName: string,
+  instanceConfig: InstanceConfig,
+): ResolvedWebConfig | undefined {
+  const cfg = instanceConfig.web;
+  // Enabled by default — opt out with `"web": { "enabled": false }`.
+  if (cfg?.enabled === false) return undefined;
+
+  const ts = cfg?.tailscale;
+  const tailscaleEnabled = ts?.enabled !== false;
+  const funnel = ts?.funnel === true;
+
+  return {
+    port: cfg?.port ?? WEB_DEFAULT_PORT,
+    username: cfg?.username ?? WEB_DEFAULT_USERNAME,
+    tailscaleHostname: ts?.hostname ?? `sandbox-${instanceName}`,
+    tailscaleEnabled,
+    // funnel implies serve; serve defaults on.
+    serve: funnel ? true : ts?.serve !== false,
+    funnel,
   };
 }

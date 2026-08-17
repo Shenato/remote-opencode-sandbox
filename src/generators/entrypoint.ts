@@ -6,6 +6,7 @@ import {
   RAPID_WINDOW,
   BACKOFF_DELAY,
   CHROME_CLEANUP_INTERVAL,
+  CONTAINER_WORKSPACE,
 } from "../constants.ts";
 
 /**
@@ -339,7 +340,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
     lines.push(`# ── Oneshot services ──`);
     const sorted = topologicalSort(oneshots);
     for (const svc of sorted) {
-      const workdir = svc.workdir ?? "/workspace";
+      const workdir = svc.workdir ?? CONTAINER_WORKSPACE;
 
       // For "bun install" / "npm install" oneshots, skip if deps are up to date
       const isInstallCmd = /\b(bun|npm|yarn|pnpm)\s+install\b/.test(
@@ -397,7 +398,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
     lines.push(`# ── Daemon services ──`);
     const sorted = topologicalSort(daemons);
     for (const svc of sorted) {
-      const workdir = svc.workdir ?? "/workspace";
+      const workdir = svc.workdir ?? CONTAINER_WORKSPACE;
       if (svc.env && Object.keys(svc.env).length > 0) {
         // Wrap in subshell with env vars — inner quotes must be escaped
         // since the whole command string is already double-quoted
@@ -434,7 +435,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   // ── Always start remote-opencode last ────────────────────────────
   lines.push(`# ── remote-opencode (Discord bridge — always last) ──`);
   lines.push(
-    `start_daemon "remote-opencode" "remote-opencode start" "/workspace"`,
+    `start_daemon "remote-opencode" "remote-opencode start" "${CONTAINER_WORKSPACE}"`,
   );
   lines.push(``);
 
@@ -457,7 +458,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`declare -A DAEMON_WORKDIRS`);
   lines.push(`declare -A DAEMON_RESTART`);
   for (const svc of daemons) {
-    const workdir = svc.workdir ?? "/workspace";
+    const workdir = svc.workdir ?? CONTAINER_WORKSPACE;
     // Must include env prefix so watchdog restarts with the same env vars
     if (svc.env && Object.keys(svc.env).length > 0) {
       const envPrefix = Object.entries(svc.env)
@@ -474,7 +475,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   }
   // remote-opencode is always a daemon with restart=always
   lines.push(`DAEMON_CMDS["remote-opencode"]="remote-opencode start"`);
-  lines.push(`DAEMON_WORKDIRS["remote-opencode"]="/workspace"`);
+  lines.push(`DAEMON_WORKDIRS["remote-opencode"]="${CONTAINER_WORKSPACE}"`);
   lines.push(`DAEMON_RESTART["remote-opencode"]="always"`);
   lines.push(``);
 

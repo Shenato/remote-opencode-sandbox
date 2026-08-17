@@ -17,6 +17,7 @@ Cloud-based AI coding agents (Copilot agents, Devin, etc.) run on someone else's
 - **Multi-project** — Mount multiple projects into a single container. Each gets its own `node_modules` volume, git credentials, and service configuration. Work on a frontend and backend simultaneously.
 - **Reproducible** — Everything is generated from config. Tear it down and rebuild in seconds. Share `.sandbox.json` with your team so everyone gets the same setup.
 - **Always running** — Set up systemd auto-start and the sandbox comes up on boot. Your AI coding agent is always ready, waiting for instructions on Discord.
+- **Phone-friendly web UI** — Alongside Discord, the sandbox serves the OpenCode web interface over Tailscale at `https://sandbox-<instance>.<tailnet>.ts.net`, installable as a standalone app on your phone. No port forwarding, no public exposure, no GitHub. See [docs/REMOTE-WEB-ACCESS.md](docs/REMOTE-WEB-ACCESS.md).
 
 ## How it works
 
@@ -104,6 +105,7 @@ That's it. OpenCode is now running inside Docker and reachable via Discord.
 | `sandbox instance list` | List all instances |
 | `sandbox instance remove <name>` | Delete an instance and its config |
 | `sandbox setup-autostart` | Set up systemd auto-start on boot (Linux) |
+| `sandbox web` | Show the web UI URL, credentials, and Tailscale status |
 
 All commands accept `--instance <name>` to target a specific instance (default: `default`).
 
