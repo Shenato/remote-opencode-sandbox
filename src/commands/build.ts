@@ -7,6 +7,7 @@ import {
   instanceGeneratedDir,
   saveInstanceSecrets,
   loadInstanceSecrets,
+  loadSecretsJson,
   loadGlobalConfig,
   listProjectsInInstance,
 } from "../config/manager.ts";
@@ -164,19 +165,32 @@ export function buildInstance(instanceName: string): {
   }
 
   // ── Web UI secrets ───────────────────────────────────────────────
-  // Precedence: instance secrets.json > global config > auto-generated.
+  // Precedence, highest first:
+  //   1. instance secrets.json   (explicit, per-instance)
+  //   2. global config value     (explicit, all instances)
+  //   3. existing generated .env (a previous auto-generated value — sticky)
+  //   4. freshly generated
+  //
+  // Explicit user configuration must beat a previously auto-generated value,
+  // otherwise setting a password after the first build would silently do
+  // nothing. secrets.json still wins over global config so a single instance
+  // can override the default.
+  //
   // A password is ALWAYS present — opencode serves an unauthenticated server
   // when OPENCODE_SERVER_PASSWORD is unset, which would be an open remote-code-
   // execution endpoint on the tailnet. Never leave it blank.
   if (resolved.web) {
-    if (!secrets[WEB_PASSWORD_ENV] && globalConfig.webPassword) {
+    const explicit = loadSecretsJson(instanceName);
+
+    if (!explicit[WEB_PASSWORD_ENV] && globalConfig.webPassword) {
       secrets[WEB_PASSWORD_ENV] = globalConfig.webPassword;
     }
     if (!secrets[WEB_PASSWORD_ENV]) {
       secrets[WEB_PASSWORD_ENV] = crypto.randomBytes(24).toString("base64url");
       generatedWebPassword = secrets[WEB_PASSWORD_ENV];
     }
-    if (!secrets[TAILSCALE_AUTHKEY_ENV] && globalConfig.tailscaleAuthKey) {
+
+    if (!explicit[TAILSCALE_AUTHKEY_ENV] && globalConfig.tailscaleAuthKey) {
       secrets[TAILSCALE_AUTHKEY_ENV] = globalConfig.tailscaleAuthKey;
     }
     if (resolved.web.tailscaleEnabled && !secrets[TAILSCALE_AUTHKEY_ENV]) {

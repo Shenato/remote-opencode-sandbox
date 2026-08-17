@@ -57,6 +57,55 @@ and prints it once. Retrieve it any time with `sandbox web`.
 > **unauthenticated** server when it is unset — that would be an open
 > remote-code-execution endpoint on your tailnet. The build always sets one.
 
+#### Setting the password yourself
+
+Two places, both work. Changes apply on the next `sandbox build`.
+
+**Per-instance** — highest priority, use this to override one instance:
+
+```jsonc
+// ~/.config/remote-opencode-sandbox/instances/<instance>/secrets.json
+{ "OPENCODE_SERVER_PASSWORD": "my-password" }
+```
+
+**Global** — applies to every instance:
+
+```jsonc
+// ~/.config/remote-opencode-sandbox/config.json
+{ "webPassword": "my-password" }
+```
+
+Or answer the prompt during `sandbox init`.
+
+#### Finding an auto-generated password
+
+```bash
+sandbox web -i <instance>
+```
+
+It is also printed once by `sandbox build`, and stored in plain text at
+`~/.config/remote-opencode-sandbox/instances/<instance>/generated/.env`.
+
+Auto-generated passwords are **stable** — rebuilding does not rotate them. To
+force a new one, delete the `OPENCODE_SERVER_PASSWORD` line from that `.env`
+(and from `secrets.json` / `config.json` if set) and rebuild.
+
+#### Precedence
+
+Highest first. Explicit configuration always beats a previously auto-generated
+value, so setting a password after the first build takes effect immediately.
+
+| # | Source | Notes |
+|---|--------|-------|
+| 1 | `instances/<name>/secrets.json` | per-instance override |
+| 2 | `config.json` → `webPassword` | global default |
+| 3 | existing `generated/.env` | a previous auto-generated value, sticky |
+| 4 | auto-generated | 24 random bytes, base64url |
+
+> Whichever you change, apply it with:
+> `sandbox build -i <i> && sandbox down -i <i> && sandbox up -i <i>`
+> — compose does not reload `.env` on a plain restart.
+
 ### 2. Build and start
 
 ```bash
