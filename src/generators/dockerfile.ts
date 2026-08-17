@@ -227,6 +227,15 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   lines.push(`COPY --chown=coder:coder opencode.docker.json /home/coder/.config/opencode/opencode.json`);
   lines.push(``);
 
+  // OpenCode plugins — auto-loaded from the global plugin directory.
+  // This is where the `question` tool gets hard-blocked; the `tools` key in
+  // opencode.json does not work for it (verified). See opencode-plugins.ts.
+  lines.push(`# OpenCode plugins (auto-loaded from this directory)`);
+  lines.push(
+    `COPY --chown=coder:coder opencode-plugins/ /home/coder/.config/opencode/plugins/`,
+  );
+  lines.push(``);
+
   // Copy workspace AGENTS.md so the bot knows about its environment
   lines.push(`# Workspace instructions (auto-generated environment docs for the AI agent)`);
   lines.push(`COPY --chown=coder:coder AGENTS.md ${CONTAINER_WORKSPACE}/AGENTS.md`);

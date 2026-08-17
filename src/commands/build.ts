@@ -19,6 +19,7 @@ import {
   generateGitCredentials,
   generateAgentsMd,
   generateTailscaleScript,
+  generateNoInteractiveQuestionPlugin,
 } from "../generators/index.ts";
 import {
   WEB_PASSWORD_ENV,
@@ -128,6 +129,15 @@ export function buildInstance(instanceName: string): {
       fs.mkdirSync(tsStateDir, { recursive: true, mode: 0o700 });
     }
   }
+
+  // OpenCode plugins — copied into ~/.config/opencode/plugins/ in the image
+  const pluginDir = path.join(genDir, "opencode-plugins");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pluginDir, "no-interactive-question.js"),
+    generateNoInteractiveQuestionPlugin(),
+    "utf-8"
+  );
 
   // Ensure .env exists with at least the global secrets
   const globalConfig = loadGlobalConfig();

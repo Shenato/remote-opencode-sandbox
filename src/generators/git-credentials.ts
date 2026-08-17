@@ -83,11 +83,28 @@ export function generateGitCredentials(
         mode: 0o600,
       });
 
-      // Write per-project gitconfig fragment
+      // Write per-project gitconfig fragment.
+      //
+      // The empty `helper =` line is load-bearing. In git, an empty
+      // credential.helper value RESETS the helper list. Without it, the
+      // fallback `default` helper declared earlier in gitconfig.sandbox stays
+      // first in the list, and git uses the FIRST helper that returns a
+      // credential for github.com — which is always `default`. That made every
+      // per-project PAT dead config: verified with `git credential fill`, a
+      // project with its own fine-grained PAT was being served the default
+      // classic PAT instead.
+      //
+      // It also prevents cross-contamination on writeback. Git calls `store`
+      // on every helper in the list after a successful auth, so with both
+      // helpers active the default credential file would get overwritten with
+      // the project's token and vice versa. Resetting to a single helper means
+      // `store` rewrites only this project's own file, with its own token.
       const projGitconfig = path.join(credDir, `${proj.name}.gitconfig`);
       const projGitconfigContent = [
         `# Credentials for project: ${proj.name}`,
         "[credential]",
+        "\t# reset the helper list so the fallback below is not consulted first",
+        "\thelper =",
         `\thelper = store --file=${containerCredPath(proj.name)}`,
         "",
       ].join("\n");

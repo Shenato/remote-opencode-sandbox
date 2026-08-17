@@ -45,6 +45,40 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
   lines.push(`## Critical Rules`);
   lines.push(``);
   lines.push(
+    `**NEVER use the \`question\` tool. It is disabled and will throw an error.**`,
+  );
+  lines.push(``);
+  lines.push(
+    `You are talking to a user through a Discord bot. There is no interactive UI`,
+  );
+  lines.push(
+    `on the other end, so an interactive prompt can never be answered. Calling`,
+  );
+  lines.push(
+    `\`question\` used to hang sessions forever — the user sent a message, you`,
+  );
+  lines.push(
+    `went quiet mid-task, and nothing ever came back. It is now hard-blocked.`,
+  );
+  lines.push(``);
+  lines.push(`When you need a decision from the user:`);
+  lines.push(``);
+  lines.push(
+    `1. Pick the most reasonable option yourself and say so in plain text.`,
+  );
+  lines.push(`2. Finish the task end to end.`);
+  lines.push(
+    `3. Put any genuine question as plain text at the END of your reply.`,
+  );
+  lines.push(``);
+  lines.push(
+    `Never stop and wait for input. A half-finished task with a stated assumption`,
+  );
+  lines.push(
+    `is far more useful than silence. The user can always correct you next turn.`,
+  );
+  lines.push(``);
+  lines.push(
     `**ALWAYS commit and push after making changes to any project.** This container`,
   );
   lines.push(
@@ -148,12 +182,27 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
   lines.push(`## Git Authentication`);
   lines.push(``);
   lines.push(
-    `This container uses **HTTPS with GitHub PATs** (Personal Access Tokens)`,
+    `Most git operations here authenticate over **HTTPS with GitHub PATs**`,
   );
   lines.push(
-    `for all git operations — **not SSH keys**. Authentication is handled`,
+    `(Personal Access Tokens), routed automatically by git credential helpers.`,
   );
-  lines.push(`automatically via git credential helpers.`);
+  if (instance.ssh) {
+    lines.push(
+      `An **SSH key is also mounted and working**, so projects whose remote is an`,
+    );
+    lines.push(
+      `\`ssh://\`/\`git@\` URL authenticate via that key instead. Both paths are`,
+    );
+    lines.push(
+      `valid — check \`git remote -v\` to see which one a given project uses, and`,
+    );
+    lines.push(
+      `do not "fix" a working SSH remote by rewriting it to HTTPS.`,
+    );
+  } else {
+    lines.push(`SSH keys are **not** configured in this container.`);
+  }
   lines.push(``);
   lines.push(`### How it works`);
   lines.push(``);
@@ -176,9 +225,12 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
   lines.push(``);
   lines.push(`### What to use`);
   lines.push(``);
-  lines.push(`- **Always use HTTPS URLs** for git remotes, not SSH.`);
-  lines.push(`  - Correct: \`https://github.com/org/repo.git\``);
-  lines.push(`  - Wrong: \`git@github.com:org/repo.git\``);
+  lines.push(`- **Prefer HTTPS URLs** for git remotes you create yourself:`);
+  lines.push(`  \`https://github.com/org/repo.git\``);
+  lines.push(
+    `  Leave existing remotes alone — an existing \`git@github.com:...\` remote`,
+  );
+  lines.push(`  is authenticated by the mounted SSH key and works fine.`);
   lines.push(
     `- \`git clone\`, \`git push\`, \`git pull\` — credentials are injected automatically.`,
   );
@@ -202,6 +254,138 @@ export function generateAgentsMd(instance: ResolvedInstance): string {
     `creating a repo, tell the user so they can optionally add it as a`,
   );
   lines.push(`managed project via \`sandbox add\` on the host.`);
+  lines.push(``);
+  lines.push(`### Troubleshooting: did my push actually fail?`);
+  lines.push(``);
+  lines.push(
+    `**Judge git by its exit code, never by whether stderr contains \`fatal:\`.**`,
+  );
+  lines.push(
+    `Git credential helpers run as separate processes and print their own`,
+  );
+  lines.push(
+    `\`fatal:\` lines that do NOT mean your operation failed. A real past incident:`,
+  );
+  lines.push(``);
+  lines.push(`\`\`\`bash`);
+  lines.push(`$ git ls-remote origin HEAD`);
+  lines.push(
+    `fatal: unable to get credential storage lock in 1000 ms: Read-only file system`,
+  );
+  lines.push(
+    `fatal: unable to get credential storage lock in 1000 ms: Read-only file system`,
+  );
+  lines.push(`be26113fd4ab03beec061718964777c206bcc1b8	HEAD`);
+  lines.push(`# exit code: 0  ← the command SUCCEEDED`);
+  lines.push(`\`\`\``);
+  lines.push(``);
+  lines.push(
+    `An agent saw those lines, concluded every push had failed, and abandoned a`,
+  );
+  lines.push(
+    `commit. Auth had been working the whole time. Check properly:`,
+  );
+  lines.push(``);
+  lines.push(`\`\`\`bash`);
+  lines.push(`git push origin HEAD; echo "exit=$?"`);
+  lines.push(`\`\`\``);
+  lines.push(``);
+  lines.push(
+    `Never append \`; echo exit:0\`, \`|| true\`, or \`2>/dev/null\` to a git command`,
+  );
+  lines.push(
+    `you intend to verify — that destroys the only signal that matters.`,
+  );
+  lines.push(``);
+  lines.push(`**The authoritative check is whether the remote moved:**`);
+  lines.push(``);
+  lines.push(`\`\`\`bash`);
+  lines.push(`git fetch origin`);
+  lines.push(`git status -sb | head -1        # "[ahead 1]" means NOT pushed`);
+  lines.push(`git rev-parse HEAD origin/HEAD  # compare the two SHAs`);
+  lines.push(`\`\`\``);
+  lines.push(``);
+  lines.push(`### Troubleshooting: git auth genuinely broken`);
+  lines.push(``);
+  lines.push(`Diagnose in this order, and report what you find:`);
+  lines.push(``);
+  lines.push(`\`\`\`bash`);
+  lines.push(`# 1. Which credential helper is this repo routed to?`);
+  lines.push(`git config --get-all credential.helper`);
+  lines.push(``);
+  lines.push(`# 2. Does auth work at all? (safe, read-only, no side effects)`);
+  lines.push(`git ls-remote origin HEAD; echo "exit=$?"`);
+  lines.push(``);
+  lines.push(`# 3. What is the remote?`);
+  lines.push(`git remote -v`);
+  lines.push(`\`\`\``);
+  lines.push(``);
+  lines.push(
+    `An **empty** value in the \`credential.helper\` output is a real problem: in`,
+  );
+  lines.push(
+    `git, an empty helper value *resets the helper list to empty*, disabling all`,
+  );
+  lines.push(
+    `credential routing for that repo. It is usually set by a stray`,
+  );
+  lines.push(
+    `\`git config --local credential.helper ""\`. Report it to the user rather`,
+  );
+  lines.push(`than silently working around it.`);
+  lines.push(``);
+  lines.push(
+    `Git is configured to **never** prompt (\`GIT_TERMINAL_PROMPT=0\`,`,
+  );
+  lines.push(
+    `\`GIT_ASKPASS\`, SSH \`BatchMode=yes\`), so auth problems fail fast with an`,
+  );
+  lines.push(
+    `error. If a git command ever appears to hang, that is a bug worth reporting,`,
+  );
+  lines.push(`not something to wait out.`);
+  lines.push(``);
+  lines.push(`### What you must NOT do`);
+  lines.push(``);
+  lines.push(
+    `- Do NOT embed a PAT in a remote URL (\`https://x-access-token:<PAT>@...\`).`,
+  );
+  lines.push(
+    `  It writes the secret in plaintext into \`.git/config\`, and it silently`,
+  );
+  lines.push(
+    `  bypasses credential routing so token rotation stops taking effect.`,
+  );
+  lines.push(`- Do NOT run \`git config --local credential.helper ""\`.`);
+  lines.push(
+    `- Do NOT edit files under \`~/.sandbox/git-credentials/\`. They are`,
+  );
+  lines.push(
+    `  regenerated from the host on every container start; your edits are lost.`,
+  );
+  lines.push(
+    `- Do NOT \`git commit --amend\` or force-push to fix a push you only *think*`,
+  );
+  lines.push(`  failed. Verify with \`git fetch\` first.`);
+  lines.push(``);
+  lines.push(`### Is my work safe if the container restarts?`);
+  lines.push(``);
+  lines.push(
+    `Projects listed as **host-mounted** in the Projects section live on the`,
+  );
+  lines.push(
+    `user's real filesystem. Commits there survive container restarts even`,
+  );
+  lines.push(
+    `if never pushed. Projects listed as **cloned** exist only inside the`,
+  );
+  lines.push(
+    `container and DO lose unpushed commits on rebuild. Check which kind you are`,
+  );
+  lines.push(
+    `in before telling the user their work is at risk — claiming false data loss`,
+  );
+  lines.push(`causes needless panic.`);
   lines.push(``);
 
   // ── Installed Software ──────────────────────────────────────────────────

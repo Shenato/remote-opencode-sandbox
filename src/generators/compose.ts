@@ -161,9 +161,17 @@ export function generateCompose(instance: ResolvedInstance): string {
   }
 
   // Git credentials (per-project PATs via includeIf)
-  lines.push(`      # Git credentials (per-project PATs, read-only)`);
+  // Mounted at a *-src path and copied to a writable location by the
+  // entrypoint. `git credential-store` takes a .lock file next to its
+  // --file on every successful auth, so pointing git directly at a
+  // read-only mount makes every git operation emit a scary
+  // "fatal: unable to get credential storage lock: Read-only file system".
+  // The operation still succeeds, but the noise is indistinguishable from a
+  // real auth failure and has already misled the agent into thinking its
+  // pushes failed. Keep the host mount read-only; give git a writable copy.
+  lines.push(`      # Git credentials (per-project PATs, read-only source)`);
   lines.push(
-    `      - ./git-credentials:/home/coder/.sandbox/git-credentials:ro`,
+    `      - ./git-credentials:/home/coder/.sandbox/git-credentials-src:ro`,
   );
   lines.push(``);
 
@@ -213,6 +221,19 @@ export function generateCompose(instance: ResolvedInstance): string {
   lines.push(
     `      - OPENCODE_CONFIG=/home/coder/.sandbox/opencode.docker.json`,
   );
+  lines.push(``);
+
+  // ── Non-interactive git ──────────────────────────────────────────
+  // Nothing in this container has a human on a TTY. If git decides it needs a
+  // username/password or an SSH passphrase it will block on stdin forever,
+  // which surfaces to the user as the agent silently hanging mid-task (seen as
+  // a `bash` tool stuck at status "running" on `git push`). Force every git
+  // auth path to fail fast instead, so the agent gets an error it can report.
+  lines.push(`      # Never block on an interactive git/SSH credential prompt`);
+  lines.push(`      - GIT_TERMINAL_PROMPT=0`);
+  lines.push(`      - GIT_ASKPASS=/bin/true`);
+  lines.push(`      - SSH_ASKPASS=/bin/true`);
+  lines.push(`      - GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new`);
   lines.push(``);
 
   // ── Thread-pool caps ─────────────────────────────────────────────

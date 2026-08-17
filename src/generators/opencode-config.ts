@@ -12,6 +12,14 @@ export function generateOpenCodeConfig(instance: ResolvedInstance): string {
     $schema: "https://opencode.ai/config.json",
     permission: instance.permission,
     mcp: instance.mcp,
+    // The only client for these OpenCode servers is the remote-opencode Discord
+    // bot, which has no channel for answering interactive prompts. The `question`
+    // tool blocks until a client responds, so if the model calls it the session
+    // hangs forever with the tool stuck in state "running" and the user just sees
+    // silence. Disable it so the model asks in plain text instead.
+    tools: {
+      question: false,
+    },
     // Point OpenCode to the workspace-level AGENTS.md so the bot
     // always knows about its environment, installed tools, and MCPs
     instructions: [`${CONTAINER_WORKSPACE}/AGENTS.md`],

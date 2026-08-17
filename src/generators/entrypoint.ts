@@ -113,6 +113,81 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   }
   lines.push(``);
 
+  // ── Git credentials: read-only mount -> writable copy ────────────
+  // See compose.ts for the rationale. Must run before any clone/pull below.
+  lines.push(`# ── Git credentials (read-only mount -> writable copy) ──`);
+  lines.push(`GIT_CRED_SRC="$HOME/.sandbox/git-credentials-src"`);
+  lines.push(`GIT_CRED_DIR="$HOME/.sandbox/git-credentials"`);
+  lines.push(`if [ -d "$GIT_CRED_SRC" ]; then`);
+  lines.push(`  mkdir -p "$GIT_CRED_DIR"`);
+  lines.push(`  cp -f "$GIT_CRED_SRC"/* "$GIT_CRED_DIR"/ 2>/dev/null || true`);
+  lines.push(`  chmod 700 "$GIT_CRED_DIR"`);
+  lines.push(`  chmod 600 "$GIT_CRED_DIR"/* 2>/dev/null || true`);
+  lines.push(
+    `  log "preflight" "Git credentials copied to writable $GIT_CRED_DIR"`,
+  );
+  lines.push(`else`);
+  lines.push(
+    `  log "preflight" "WARNING: $GIT_CRED_SRC not mounted — git auth may fail"`,
+  );
+  lines.push(`fi`);
+  lines.push(``);
+
+  // ── Network readiness ────────────────────────────────────────────
+  // Docker can start the container before its DNS resolver is answering.
+  // Without this wait, `ssh-keyscan` and every `git clone` below fail with
+  // "Could not resolve hostname github.com", which leaves gitUrl projects with
+  // no working tree at all. Their services then fail `cd` forever and the
+  // watchdog restarts them every 15s in a permanent crash loop.
+  lines.push(`# ── Wait for DNS to be ready ──`);
+  lines.push(`wait_for_dns() {`);
+  lines.push(`  local host="\${1:-github.com}"`);
+  lines.push(`  local attempts="\${2:-30}"`);
+  lines.push(`  local i=1`);
+  lines.push(`  while [ "$i" -le "$attempts" ]; do`);
+  lines.push(`    if getent hosts "$host" >/dev/null 2>&1; then`);
+  lines.push(`      [ "$i" -gt 1 ] && log "preflight" "DNS ready after \${i} attempt(s)"`);
+  lines.push(`      return 0`);
+  lines.push(`    fi`);
+  lines.push(`    sleep 1`);
+  lines.push(`    i=$((i + 1))`);
+  lines.push(`  done`);
+  lines.push(
+    `  log "preflight" "WARNING: DNS did not resolve $host after \${attempts}s — continuing anyway"`,
+  );
+  lines.push(`  return 1`);
+  lines.push(`}`);
+  lines.push(`wait_for_dns github.com 30 || true`);
+  lines.push(``);
+
+  // ── Git clone helper with retry ──────────────────────────────────
+  // A single transient network failure used to permanently break a project for
+  // the whole life of the container. Retry with backoff, and clean up the
+  // partial directory between attempts so the retry isn't blocked by leftovers.
+  lines.push(`# ── git clone with retry ──`);
+  lines.push(`git_clone_retry() {`);
+  lines.push(`  local scope="$1" name="$2" url="$3" target="$4"`);
+  lines.push(`  local attempts=3 i=1`);
+  lines.push(`  while [ "$i" -le "$attempts" ]; do`);
+  lines.push(
+    `    if (GIT_TERMINAL_PROMPT=0 git clone "$url" "$target" 2>&1 | sed "s/^/[$scope:$name] /"); then`,
+  );
+  lines.push(`      return 0`);
+  lines.push(`    fi`);
+  lines.push(`    rm -rf "$target"`);
+  lines.push(`    if [ "$i" -lt "$attempts" ]; then`);
+  lines.push(
+    `      log "$scope" "Clone failed for $name (attempt $i/$attempts) — retrying in $((i * 5))s"`,
+  );
+  lines.push(`      sleep $((i * 5))`);
+  lines.push(`    fi`);
+  lines.push(`    i=$((i + 1))`);
+  lines.push(`  done`);
+  lines.push(`  log "$scope" "Clone failed for $name after $attempts attempts (continuing)"`);
+  lines.push(`  return 1`);
+  lines.push(`}`);
+  lines.push(``);
+
   // ── OpenCode auth bootstrap ──────────────────────────────────────
   // The container keeps a PRIVATE opencode.db (named volume) so it never
   // shares a SQLite file with the host — that sharing, combined with VACUUM,
@@ -196,7 +271,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
         );
         lines.push(`  log "toolkit" "Cloning ${repoName}..."`);
         lines.push(
-          `  (GIT_TERMINAL_PROMPT=0 git clone "${tk.repo}" "${targetDir}" 2>&1 | sed "s/^/[toolkit:${repoName}] /") || log "toolkit" "Clone failed for ${repoName} (continuing)"`,
+          `  git_clone_retry "toolkit" "${repoName}" "${tk.repo}" "${targetDir}" || true`,
         );
         lines.push(`else`);
         lines.push(
@@ -242,7 +317,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
       );
       lines.push(`  log "repos" "Cloning ${repoName}..."`);
       lines.push(
-        `  (GIT_TERMINAL_PROMPT=0 git clone "${repoUrl}" "${targetDir}" 2>&1 | sed "s/^/[repos:${repoName}] /") || log "repos" "Clone failed for ${repoName} (continuing)"`,
+        `  git_clone_retry "repos" "${repoName}" "${repoUrl}" "${targetDir}" || true`,
       );
       lines.push(`else`);
       lines.push(
@@ -272,7 +347,7 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
       );
       lines.push(`  log "projects" "Cloning ${proj.name}..."`);
       lines.push(
-        `  (GIT_TERMINAL_PROMPT=0 git clone "${repoUrl}" "${targetDir}" 2>&1 | sed "s/^/[project:${proj.name}] /") || log "projects" "Clone failed for ${proj.name} (continuing)"`,
+        `  git_clone_retry "projects" "${proj.name}" "${repoUrl}" "${targetDir}" || true`,
       );
       lines.push(`else`);
       lines.push(
@@ -287,6 +362,14 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`# ── Run oneshot service ──`);
   lines.push(`run_oneshot() {`);
   lines.push(`  local name="$1" cmd="$2" workdir="$3"`);
+  // A missing workdir means the project never got cloned. Running anyway just
+  // produces a confusing `cd: No such file or directory` on every boot.
+  lines.push(`  if [ ! -d "$workdir" ]; then`);
+  lines.push(
+    `    log "$name" "SKIPPED: working directory $workdir does not exist (project not cloned?)"`,
+  );
+  lines.push(`    return 0`);
+  lines.push(`  fi`);
   lines.push(`  log "$name" "Running: $cmd (in $workdir)"`);
   lines.push(
     `  if (cd "$workdir" && eval "$cmd") 2>&1 | sed "s/^/[$name] /"; then`,
@@ -307,6 +390,17 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`# ── Start daemon service ──`);
   lines.push(`start_daemon() {`);
   lines.push(`  local name="$1" cmd="$2" workdir="$3"`);
+  // Without this guard a daemon whose workdir is missing dies instantly, the
+  // watchdog sees it exited, restarts it, and the container spins forever at
+  // one restart per service per watchdog tick. Drop it from PID tracking so
+  // the watchdog stops considering it entirely.
+  lines.push(`  if [ ! -d "$workdir" ]; then`);
+  lines.push(
+    `    log "$name" "SKIPPED: working directory $workdir does not exist (project not cloned?) — not supervising"`,
+  );
+  lines.push(`    unset "DAEMON_PIDS[$name]"`);
+  lines.push(`    return 0`);
+  lines.push(`  fi`);
   lines.push(`  log "$name" "Starting: $cmd (in $workdir)"`);
   lines.push(`  (cd "$workdir" && eval "$cmd") 2>&1 | sed "s/^/[$name] /" &`);
   lines.push(`  DAEMON_PIDS[$name]=$!`);
