@@ -379,6 +379,15 @@ export function webCommand(options: { instance: string }): void {
     chalk.dim(`  Internal: 127.0.0.1:${web.port} (not published to the host)`),
   );
 
+  console.log(
+    chalk.dim(
+      `\n  To set your own password, add to\n` +
+        `    ~/.config/remote-opencode-sandbox/instances/${instanceName}/secrets.json\n` +
+        `    { "${WEB_PASSWORD_ENV}": "your-password" }\n` +
+        `  then: sandbox build -i ${instanceName} && sandbox down -i ${instanceName} && sandbox up -i ${instanceName}`,
+    ),
+  );
+
   if (!secrets[TAILSCALE_AUTHKEY_ENV] && web.tailscaleEnabled) {
     console.log(
       chalk.yellow(`\n  No TS_AUTHKEY set — Tailscale cannot authenticate.`),
