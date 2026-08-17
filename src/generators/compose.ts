@@ -1,5 +1,6 @@
 import os from "node:os";
 import type { ResolvedInstance } from "../types.ts";
+import { TAILSCALE_STATE_DIR, WEB_USERNAME_ENV } from "../constants.ts";
 
 /**
  * Generate docker-compose.yml content for a sandbox instance.
@@ -78,6 +79,21 @@ export function generateCompose(instance: ResolvedInstance): string {
     lines.push(``);
   }
 
+  // The web UI port is deliberately absent from `ports:`. It binds to
+  // 127.0.0.1 inside the container and is reachable ONLY through the
+  // Tailscale daemon. Publishing it here would expose the agent to
+  // anything that can reach the Docker host.
+  if (instance.web) {
+    lines.push(
+      `    # NOTE: opencode web listens on 127.0.0.1:${instance.web.port} INSIDE the`,
+    );
+    lines.push(
+      `    # container and is intentionally NOT published. Tailscale is the only`,
+    );
+    lines.push(`    # ingress path. Do not add it to \`ports:\`.`);
+    lines.push(``);
+  }
+
   // ── Host networking ──────────────────────────────────────────────
   lines.push(
     `    # Allow container to reach host services via host.docker.internal`,
@@ -129,6 +145,20 @@ export function generateCompose(instance: ResolvedInstance): string {
     `      - ./opencode.docker.json:/home/coder/.sandbox/opencode.docker.json:ro`,
   );
   lines.push(``);
+
+  // Tailscale bootstrap script (read-only)
+  if (instance.web?.tailscaleEnabled) {
+    lines.push(`      # Tailscale bootstrap script (read-only)`);
+    lines.push(
+      `      - ./tailscale-up.sh:/home/coder/.sandbox/tailscale-up.sh:ro`,
+    );
+    lines.push(``);
+    lines.push(
+      `      # Tailscale node state — persists identity across restarts`,
+    );
+    lines.push(`      - ./tailscale-state:${TAILSCALE_STATE_DIR}`);
+    lines.push(``);
+  }
 
   // Git credentials (per-project PATs via includeIf)
   lines.push(`      # Git credentials (per-project PATs, read-only)`);
@@ -198,6 +228,13 @@ export function generateCompose(instance: ResolvedInstance): string {
     lines.push(`      - RAYON_NUM_THREADS=${threadCap}    # ripgrep and other Rust tools`);
     lines.push(`      - RUST_MIN_STACK=1048576`);
     lines.push(`      - NODE_OPTIONS=--max-old-space-size=4096`);
+    lines.push(``);
+  }
+
+  // Web UI basic-auth username (password arrives via .env / env_file)
+  if (instance.web) {
+    lines.push(`      # opencode web UI — HTTP basic auth username`);
+    lines.push(`      - ${WEB_USERNAME_ENV}=${instance.web.username}`);
     lines.push(``);
   }
 

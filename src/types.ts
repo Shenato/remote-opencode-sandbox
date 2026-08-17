@@ -23,6 +23,65 @@ export interface GlobalConfig {
   ssh?: SshConfig;
   /** Default instance name */
   defaultInstance: string;
+  /**
+   * Tailscale auth key used to join the sandbox container to your tailnet.
+   * Prefer a REUSABLE + EPHEMERAL + PREAUTHORIZED key, ideally tagged
+   * (e.g. `tag:sandbox`) so tailnet ACLs can restrict who reaches it.
+   * Can be overridden per-instance via secrets.json (TS_AUTHKEY).
+   */
+  tailscaleAuthKey?: string;
+  /**
+   * Default HTTP basic-auth password for the opencode web UI.
+   * Applies to every instance unless overridden in that instance's
+   * secrets.json (OPENCODE_SERVER_PASSWORD).
+   */
+  webPassword?: string;
+}
+
+/**
+ * Remote web access configuration.
+ *
+ * Runs `opencode web` inside the container bound to loopback, and exposes it
+ * to your devices over Tailscale. This is additive — the Discord bridge keeps
+ * running independently, so both control surfaces work at the same time.
+ */
+export interface WebAccessConfig {
+  /** Enable the opencode web UI daemon (default: true) */
+  enabled?: boolean;
+  /** Loopback port inside the container (default: 7080). Never published. */
+  port?: number;
+  /** HTTP basic-auth username (default: "opencode") */
+  username?: string;
+  /** Tailscale exposure settings */
+  tailscale?: TailscaleConfig;
+}
+
+/**
+ * Tailscale sidecar configuration.
+ *
+ * Runs `tailscaled` in userspace-networking mode so it needs NO extra Linux
+ * capabilities and no /dev/net/tun — the container's `cap_drop: ALL` and
+ * `no-new-privileges` hardening stays fully intact.
+ */
+export interface TailscaleConfig {
+  /** Enable the Tailscale daemon (default: true when web access is enabled) */
+  enabled?: boolean;
+  /** Hostname on the tailnet (default: "sandbox-<instance>") */
+  hostname?: string;
+  /**
+   * Serve the web UI over HTTPS inside the tailnet via `tailscale serve`.
+   * Default: true. This provisions a real Let's Encrypt certificate for
+   * <hostname>.<tailnet>.ts.net, which is REQUIRED for the browser to treat
+   * the page as a secure context and offer "Install app" (PWA).
+   */
+  serve?: boolean;
+  /**
+   * Expose the UI to the PUBLIC internet via `tailscale funnel`.
+   * Default: false. Leave this off unless you fully understand the exposure —
+   * funnel makes the UI reachable by anyone who knows the URL, leaving the
+   * basic-auth password as the only barrier.
+   */
+  funnel?: boolean;
 }
 
 /** An instance is a single Docker container that can host multiple projects */
@@ -54,6 +113,11 @@ export interface InstanceConfig {
   extraRepos?: string[];
   /** Multi-agent team configuration (worker/reviewer/planner on kanban boards) */
   agentTeam?: AgentTeamConfig;
+  /**
+   * Remote web access (opencode web UI + Tailscale).
+   * Enabled by default. Runs alongside the Discord bridge, not instead of it.
+   */
+  web?: WebAccessConfig;
   /**
    * Local path to a remote-opencode source directory.
    * When set, `sandbox build` will `npm pack` this directory and install
@@ -504,8 +568,26 @@ export interface ResolvedInstance {
   extraRepos: string[];
   /** Resolved agent team config (undefined when agent team disabled) */
   agentTeam?: ResolvedAgentTeamConfig;
+  /** Resolved web access config (undefined when web access disabled) */
+  web?: ResolvedWebConfig;
   /** Local remote-opencode tarball filename (set when localRemoteOpencodePath is configured) */
   localRemoteOpencodeTarball?: string;
+}
+
+/** Fully resolved web access configuration */
+export interface ResolvedWebConfig {
+  /** Loopback port inside the container */
+  port: number;
+  /** HTTP basic-auth username */
+  username: string;
+  /** Tailnet hostname */
+  tailscaleHostname: string;
+  /** Whether the Tailscale daemon should run */
+  tailscaleEnabled: boolean;
+  /** Whether to run `tailscale serve` (HTTPS inside the tailnet) */
+  serve: boolean;
+  /** Whether to run `tailscale funnel` (PUBLIC internet exposure) */
+  funnel: boolean;
 }
 
 export interface ResolvedProject {

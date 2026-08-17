@@ -1,4 +1,9 @@
 import type { DockerInstallStep, ResolvedInstance } from "../types.ts";
+import {
+  CONTAINER_WORKSPACE,
+  CONTAINER_WORKSPACE_COMPAT_LINK,
+  TAILSCALE_STATE_DIR,
+} from "../constants.ts";
 
 /**
  * Chrome dependency libraries required for headless Chrome in containers.
@@ -165,9 +170,21 @@ export function generateDockerfile(instance: ResolvedInstance): string {
     lines.push(``);
   }
 
+  // ── Tailscale (userspace mode — no NET_ADMIN, no /dev/net/tun) ────
+  if (instance.web?.tailscaleEnabled) {
+    lines.push(`# Tailscale — remote access to the opencode web UI.`);
+    lines.push(`# Runs in userspace-networking mode as the unprivileged 'coder'`);
+    lines.push(`# user, so the container keeps cap_drop:ALL + no-new-privileges.`);
+    lines.push(`RUN curl -fsSL https://tailscale.com/install.sh | sh`);
+    lines.push(``);
+  }
+
   // ── Workspace and directory setup ─────────────────────────────────
-  lines.push(`# Workspace — projects are mounted here`);
-  lines.push(`RUN mkdir -p /workspace`);
+  lines.push(`# Workspace — projects are mounted here.`);
+  lines.push(`# NOTE: this lives inside /home/coder because the opencode web UI's`);
+  lines.push(`# project picker fuzzy-searches from $HOME. Projects mounted outside`);
+  lines.push(`# the home directory would be invisible in the picker.`);
+  lines.push(`RUN mkdir -p ${CONTAINER_WORKSPACE}`);
 
   // Pre-create node_modules dirs for each host-mounted project that uses node
   // Remote-only projects are cloned at runtime, so their dirs don't exist at build time
@@ -180,7 +197,15 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   }
 
   // chown AFTER all dirs are created, so named volumes inherit coder ownership
-  lines.push(`RUN chown -R coder:coder /workspace`);
+  lines.push(`RUN chown -R coder:coder ${CONTAINER_WORKSPACE}`);
+  lines.push(``);
+
+  // Backwards compatibility: anything still referencing the old absolute path
+  // (project .sandbox.json files, user scripts, saved project configs) resolves.
+  lines.push(`# Compatibility symlink for the previous workspace location`);
+  lines.push(
+    `RUN ln -sfn ${CONTAINER_WORKSPACE} ${CONTAINER_WORKSPACE_COMPAT_LINK}`,
+  );
   lines.push(``);
 
   // Create directories for config/data mounts (so Docker doesn't create them as root)
@@ -191,8 +216,9 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   lines.push(`    && mkdir -p /home/coder/.remote-opencode \\`);
   lines.push(`    && mkdir -p /home/coder/.sandbox/git-credentials \\`);
   lines.push(`    && mkdir -p /home/coder/.ssh \\`);
+  lines.push(`    && mkdir -p ${TAILSCALE_STATE_DIR} \\`);
   lines.push(`    && chmod 700 /home/coder/.ssh \\`);
-  lines.push(`    && chown -R coder:coder /home/coder/.config /home/coder/.local /home/coder/.remote-opencode /home/coder/.sandbox /home/coder/.ssh`);
+  lines.push(`    && chown -R coder:coder /home/coder/.config /home/coder/.local /home/coder/.remote-opencode /home/coder/.sandbox /home/coder/.ssh ${TAILSCALE_STATE_DIR}`);
   lines.push(``);
 
   // Copy opencode.docker.json into the image as fallback
@@ -203,7 +229,7 @@ export function generateDockerfile(instance: ResolvedInstance): string {
 
   // Copy workspace AGENTS.md so the bot knows about its environment
   lines.push(`# Workspace instructions (auto-generated environment docs for the AI agent)`);
-  lines.push(`COPY --chown=coder:coder AGENTS.md /workspace/AGENTS.md`);
+  lines.push(`COPY --chown=coder:coder AGENTS.md ${CONTAINER_WORKSPACE}/AGENTS.md`);
   lines.push(``);
 
   // ── Entrypoint ───────────────────────────────────────────────────
@@ -226,7 +252,7 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   lines.push(`    && git config --global include.path /home/coder/.sandbox/git-credentials/gitconfig.sandbox`);
   lines.push(``);
 
-  lines.push(`WORKDIR /workspace`);
+  lines.push(`WORKDIR ${CONTAINER_WORKSPACE}`);
   lines.push(`ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]`);
 
   return lines.join("\n") + "\n";

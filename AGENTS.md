@@ -52,6 +52,7 @@ bin/sandbox.ts  →  src/cli.ts (Commander)  →  src/commands/*.ts
 | `src/generators/opencode-config.ts` | Generates `opencode.docker.json` for the AI agent |
 | `src/generators/agents-md.ts` | Generates `AGENTS.md` for inside the container (AI self-awareness) |
 | `src/generators/git-credentials.ts` | Per-project PAT credential files + gitconfig with `includeIf` routing |
+| `src/generators/tailscale.ts` | Generates `tailscale-up.sh` — userspace-mode Tailscale bootstrap (daemon + login + serve) |
 | `src/templates/*.ts` | Template definitions (pure data, no inheritance) |
 | `src/utils/env-scanner.ts` | Scans `.env` files for localhost refs needing container overrides |
 | `src/commands/build.ts` | Build orchestrator — calls `resolveInstance()` then all generators |
@@ -102,6 +103,24 @@ The generated `docker-entrypoint.sh` is a full bash process supervisor:
 - Watchdog loop checks daemon health every 15s
 - Graceful SIGTERM/SIGINT propagation
 - `remote-opencode` (Discord bot) always starts last
+- `web:tailscale` and `web:opencode-web` daemons provide remote web access **alongside** Discord
+
+### Remote Web Access
+`opencode web` runs bound to `127.0.0.1` inside the container and is exposed only
+through a Tailscale daemon running in **userspace-networking mode** (no `NET_ADMIN`,
+no `/dev/net/tun`, so `cap_drop: ALL` is preserved). The web port is deliberately
+absent from compose `ports:`. See `docs/REMOTE-WEB-ACCESS.md`.
+
+Tailscale bootstrap is ONE daemon, not a oneshot + daemon pair: the supervisor runs
+all oneshots before any daemon, so a `tailscale up` oneshot would execute before
+`tailscaled` existed.
+
+### Container Workspace Location
+`CONTAINER_WORKSPACE` is `/home/coder/workspace`, **not** `/workspace`. The opencode
+web UI project picker fuzzy-searches from `$HOME`, so projects outside the home
+directory are invisible in the picker. A `/workspace` compat symlink is created in
+the image so old hardcoded paths still resolve. Always use the `CONTAINER_WORKSPACE`
+constant — never hardcode either path.
 
 ### Compose Generation
 `docker-compose.yml` is generated as a raw template string, NOT using the `yaml` library. This is intentional for readability and control over formatting.

@@ -1,4 +1,5 @@
 import type { ResolvedInstance, ResolvedAgentTeamConfig } from "../types.ts";
+import { CONTAINER_WORKSPACE } from "../constants.ts";
 
 /**
  * Generate the opencode.docker.json config for the container.
@@ -13,7 +14,7 @@ export function generateOpenCodeConfig(instance: ResolvedInstance): string {
     mcp: instance.mcp,
     // Point OpenCode to the workspace-level AGENTS.md so the bot
     // always knows about its environment, installed tools, and MCPs
-    instructions: ["/workspace/AGENTS.md"],
+    instructions: [`${CONTAINER_WORKSPACE}/AGENTS.md`],
   };
 
   // When agent team is enabled, inject agent definitions and slash commands

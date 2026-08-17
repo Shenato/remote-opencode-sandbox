@@ -169,12 +169,46 @@ export async function initCommand(): Promise<void> {
     };
   }
 
+  // ── Remote web access ───────────────────────────────────────────
+  console.log(chalk.bold("\nRemote web access (opencode web UI)"));
+  console.log(
+    chalk.dim(
+      "Runs the opencode web UI in the container and exposes it to your own\n" +
+        "devices over Tailscale. This runs ALONGSIDE the Discord bridge —\n" +
+        "both control surfaces stay available.\n",
+    ),
+  );
+
+  console.log(
+    chalk.dim(
+      "Tailscale auth key: create at https://login.tailscale.com/admin/settings/keys\n" +
+        "Recommended: Reusable + Ephemeral + Preauthorized, tagged 'tag:sandbox'.\n",
+    ),
+  );
+
+  const tsKey = await password({
+    message: "Tailscale auth key (leave empty to set later):",
+  });
+
+  console.log(
+    chalk.dim(
+      "\nWeb UI password protects the HTTP endpoint as a second layer behind\n" +
+        "Tailscale. Leave empty to auto-generate a strong one at build time.\n",
+    ),
+  );
+
+  const webPw = await password({
+    message: "Web UI password (empty = auto-generate):",
+  });
+
   // ── Save global config ──────────────────────────────────────────
   const config: GlobalConfig = {
     git: { name: gitName.trim(), email: gitEmail.trim() },
     defaultGithubPat: ghToken || undefined,
     ssh: sshConfig,
     defaultInstance: DEFAULT_INSTANCE,
+    tailscaleAuthKey: tsKey.trim() || undefined,
+    webPassword: webPw.trim() || undefined,
   };
 
   saveGlobalConfig(config);

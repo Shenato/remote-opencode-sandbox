@@ -19,8 +19,29 @@ export const PROJECT_SANDBOX_FILE = ".sandbox.json";
 /** Default instance name */
 export const DEFAULT_INSTANCE = "default";
 
-/** Container workspace root */
-export const CONTAINER_WORKSPACE = "/workspace";
+/**
+ * Container workspace root.
+ *
+ * This lives INSIDE the container user's home directory on purpose.
+ * The opencode web UI's project picker fuzzy-searches from `$HOME`, so
+ * projects mounted outside the home directory are invisible in the picker.
+ * Keeping the home directory small also makes that search near-instant.
+ *
+ * `CONTAINER_WORKSPACE_COMPAT_LINK` is symlinked to this path in the image so
+ * any pre-existing hardcoded `/workspace/...` paths (in `.sandbox.json` files,
+ * project configs, or user scripts) keep resolving.
+ */
+export const CONTAINER_WORKSPACE = "/home/coder/workspace";
+
+/** Backwards-compatible symlink to CONTAINER_WORKSPACE */
+export const CONTAINER_WORKSPACE_COMPAT_LINK = "/workspace";
+
+/** Container user */
+export const CONTAINER_USER = "coder";
+export const CONTAINER_HOME = "/home/coder";
+
+/** Read-only config/scripts mounted into the container */
+export const CONTAINER_SANDBOX_DIR = `${CONTAINER_HOME}/.sandbox`;
 
 /** Default Docker base image */
 export const DEFAULT_BASE_IMAGE = "node:24-bookworm";
@@ -47,12 +68,31 @@ export const TOOLKIT_SYMLINK_NAME = ".toolkit";
  * CONTAINER_WORKTREES_DIR is retained for cleanup of pre-existing worktrees
  * created by older builds.
  */
-export const CONTAINER_AGENT_CLONES_DIR = "/workspace/.agent-clones";
-export const CONTAINER_WORKTREES_DIR = "/workspace/.worktrees";
+export const CONTAINER_AGENT_CLONES_DIR = `${CONTAINER_WORKSPACE}/.agent-clones`;
+export const CONTAINER_WORKTREES_DIR = `${CONTAINER_WORKSPACE}/.worktrees`;
 export const DAEMON_PORT_OFFSET = 100;
 
 /** Branch daemon agents commit to inside their clone. */
 export const DAEMON_BRANCH_PREFIX = "agents/daemon";
+
+/** ── Web UI (opencode web) ──────────────────────────────────────────
+ *
+ * The web UI binds to loopback ONLY. It is never published to the host and
+ * never exposed on the Docker network. The only path in is the Tailscale
+ * sidecar daemon, which proxies tailnet traffic to 127.0.0.1:<port>.
+ */
+export const WEB_DEFAULT_PORT = 7080;
+export const WEB_DEFAULT_USERNAME = "opencode";
+export const WEB_BIND_HOSTNAME = "127.0.0.1";
+/** Secret keys written into the generated .env */
+export const WEB_PASSWORD_ENV = "OPENCODE_SERVER_PASSWORD";
+export const WEB_USERNAME_ENV = "OPENCODE_SERVER_USERNAME";
+export const TAILSCALE_AUTHKEY_ENV = "TS_AUTHKEY";
+
+/** ── Tailscale (userspace mode — requires no extra capabilities) ──── */
+export const TAILSCALE_STATE_DIR = `${CONTAINER_HOME}/.tailscale`;
+export const TAILSCALE_SOCKET = `${TAILSCALE_STATE_DIR}/tailscaled.sock`;
+export const TAILSCALE_STATE_FILE = `${TAILSCALE_STATE_DIR}/tailscaled.state`;
 
 /** Agent team defaults */
 export const AGENT_DEFAULT_WORKER_MODEL = "github-copilot/claude-opus-4.6";

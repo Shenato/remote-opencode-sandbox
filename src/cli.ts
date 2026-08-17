@@ -13,6 +13,7 @@ import {
   logsCommand,
   shellCommand,
   statusCommand,
+  webCommand,
 } from "./commands/operations.ts";
 import { configCommand, configEditCommand } from "./commands/config.ts";
 import { templatesCommand } from "./commands/templates.ts";
@@ -86,6 +87,33 @@ export function runCli(): void {
         process.exit(1);
       }
       console.log(chalk.green(`Generated files in: ${result.generatedDir}`));
+      if (result.generatedWebPassword) {
+        console.log(
+          chalk.bold.yellow(
+            `\n  Web UI password (auto-generated, shown once):`,
+          ),
+        );
+        console.log(chalk.bold(`    ${result.generatedWebPassword}`));
+        console.log(
+          chalk.dim(
+            `  Stored in ${result.generatedDir}/.env — retrieve any time with: sandbox web`,
+          ),
+        );
+      }
+      if (result.missingTailscaleKey) {
+        console.log(
+          chalk.yellow(
+            `\n  Tailscale is enabled but no auth key is set — the web UI will not be reachable remotely.`,
+          ),
+        );
+        console.log(
+          chalk.dim(
+            `  Create a key at https://login.tailscale.com/admin/settings/keys then add it to:\n` +
+              `    ~/.config/remote-opencode-sandbox/instances/${options.instance}/secrets.json\n` +
+              `    { "TS_AUTHKEY": "tskey-auth-..." }`,
+          ),
+        );
+      }
       console.log(
         chalk.dim(
           `\nFiles are editable. Run ${chalk.cyan("sandbox up")} to start.`
@@ -171,6 +199,15 @@ export function runCli(): void {
     )
     .action((options) => {
       shellCommand(options);
+    });
+
+  // ── web ─────────────────────────────────────────────────────────
+  program
+    .command("web")
+    .description("Show the opencode web UI URL and credentials")
+    .option("-i, --instance <name>", "Instance", DEFAULT_INSTANCE)
+    .action((options) => {
+      webCommand(options);
     });
 
   // ── status ──────────────────────────────────────────────────────
