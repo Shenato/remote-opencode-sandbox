@@ -134,6 +134,22 @@ export interface DockerConfig {
   installBun: boolean;
   installSupabaseCli: boolean;
   extraPackages: string[];
+  /**
+   * Exact opencode version to install, e.g. "1.18.18".
+   *
+   * This is pinned on purpose. The installer previously ran unpinned
+   * (`curl … | bash`, always "latest"), which Docker then froze as a cached
+   * layer — nothing above it changed, so the layer never rebuilt and the
+   * image silently kept a months-old binary while claiming to track latest.
+   * That is the worst of both worlds: neither reproducible nor current.
+   *
+   * The version is emitted as a Dockerfile ARG, so changing it invalidates
+   * the layer and the bump actually takes effect. To roll back, set this to
+   * the previous version and rebuild.
+   *
+   * Defaults to DEFAULT_OPENCODE_VERSION when unset.
+   */
+  opencodeVersion?: string;
   /** Custom install steps for arbitrary software (escape hatch for templates) */
   installSteps?: DockerInstallStep[];
   /**

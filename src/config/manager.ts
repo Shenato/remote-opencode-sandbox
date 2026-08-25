@@ -1085,9 +1085,17 @@ export function resolveInstance(instanceName: string): ResolvedInstance | null {
           allContainerServices.push(daemonServeSvc);
 
           // Daemon: toolkit cron daemon (runs from the clone, connects to daemon-serve)
+          //
+          // AGENTS_RUN_TIMEOUT_SECONDS is passed on the command line rather than
+          // left to .agents/config.json: that file is committed in each project
+          // repo and the daemon's refreshWorktree() checks out origin/main before
+          // every dispatch, so a value set there is reverted on the next tick.
+          // The env var rides on the process and survives refreshes.
           const daemonSvc: ContainerService = {
             name: `${projectName}:agents-daemon`,
-            command: `bun run ${projAgent.toolkitSymlinkPath}/bin/cli.ts daemon --project ${projectName} --port ${daemonPort}`,
+            command:
+              `AGENTS_RUN_TIMEOUT_SECONDS=${projAgent.runTimeoutSeconds} ` +
+              `bun run ${projAgent.toolkitSymlinkPath}/bin/cli.ts daemon --project ${projectName} --port ${daemonPort}`,
             workdir: clonePath,
             type: "daemon",
             restart: "always",

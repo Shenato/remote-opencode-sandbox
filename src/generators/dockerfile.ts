@@ -3,6 +3,7 @@ import {
   CONTAINER_WORKSPACE,
   CONTAINER_WORKSPACE_COMPAT_LINK,
   TAILSCALE_STATE_DIR,
+  DEFAULT_OPENCODE_VERSION,
 } from "../constants.ts";
 
 /**
@@ -142,11 +143,24 @@ export function generateDockerfile(instance: ResolvedInstance): string {
   }
 
   // ── OpenCode (installed as root for clean global placement) ──────
-  lines.push(`# OpenCode`);
-  lines.push(`RUN curl -fsSL https://opencode.ai/install | bash \\`);
+  //
+  // The version is pinned via ARG. An unpinned `curl | bash` resolves to
+  // "latest" at build time, but Docker caches the resulting layer and never
+  // re-runs it unless something above changes — so the image silently kept a
+  // four-month-old binary. Emitting the version as an ARG makes the layer
+  // cache key depend on it: bumping the value rebuilds, and builds are
+  // reproducible. Roll back by setting docker.opencodeVersion to the old
+  // version and rebuilding.
+  const opencodeVersion =
+    instance.docker.opencodeVersion || DEFAULT_OPENCODE_VERSION;
+  lines.push(`# OpenCode (pinned — bump ARG to upgrade, invalidates this layer)`);
+  lines.push(`ARG OPENCODE_VERSION=${opencodeVersion}`);
+  lines.push(`RUN curl -fsSL https://opencode.ai/install | VERSION="\${OPENCODE_VERSION}" bash \\`);
   lines.push(`    && mv /root/.opencode/bin/opencode /usr/local/bin/opencode \\`);
   lines.push(`    && chmod 755 /usr/local/bin/opencode \\`);
-  lines.push(`    && rm -rf /root/.opencode`);
+  lines.push(`    && rm -rf /root/.opencode \\`);
+  lines.push(`    && test "$(opencode --version)" = "\${OPENCODE_VERSION}" \\`);
+  lines.push(`       || { echo "ERROR: wanted opencode \${OPENCODE_VERSION}, got $(opencode --version)"; exit 1; }`);
   lines.push(``);
 
   // ── remote-opencode ──────────────────────────────────────────────

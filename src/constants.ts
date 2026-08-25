@@ -46,6 +46,17 @@ export const CONTAINER_SANDBOX_DIR = `${CONTAINER_HOME}/.sandbox`;
 /** Default Docker base image */
 export const DEFAULT_BASE_IMAGE = "node:24-bookworm";
 
+/**
+ * Default opencode version installed into the image.
+ *
+ * Pinned deliberately — see DockerConfig.opencodeVersion for why an unpinned
+ * `curl | bash` install is unsafe here (Docker layer caching froze it at
+ * 1.3.3 for four months). Bump this to upgrade; override per-instance with
+ * `docker.opencodeVersion`. Roll back by setting either to the old version
+ * and rebuilding.
+ */
+export const DEFAULT_OPENCODE_VERSION = "1.18.18";
+
 /** Watchdog settings */
 export const WATCHDOG_INTERVAL = 15;
 export const RESTART_DELAY = 5;
@@ -98,12 +109,32 @@ export const TAILSCALE_STATE_FILE = `${TAILSCALE_STATE_DIR}/tailscaled.state`;
 export const AGENT_DEFAULT_WORKER_MODEL = "github-copilot/claude-opus-4.6";
 export const AGENT_DEFAULT_REVIEWER_MODEL = "github-copilot/claude-opus-4.6";
 export const AGENT_DEFAULT_PLANNER_MODEL = "github-copilot/claude-opus-4.6";
-export const AGENT_DEFAULT_WORKER_STEPS = 50;
-export const AGENT_DEFAULT_REVIEWER_STEPS = 30;
-export const AGENT_DEFAULT_PLANNER_STEPS = 20;
+/**
+ * Max agentic steps per run.
+ *
+ * 0 means NO CAP, and that is deliberate. opencode terminates the agentic loop
+ * by issuing a final request whose conversation ends with an assistant turn (a
+ * prefill); Anthropic models served via github-copilot reject that with
+ * "This model does not support assistant message prefill", killing the run at
+ * exactly step N of N — before the worker has committed or pushed. Runs are
+ * bounded by AGENT_DEFAULT_RUN_TIMEOUT instead.
+ */
+export const AGENT_DEFAULT_WORKER_STEPS = 0;
+export const AGENT_DEFAULT_REVIEWER_STEPS = 0;
+export const AGENT_DEFAULT_PLANNER_STEPS = 0;
 export const AGENT_DEFAULT_WORKER_INTERVAL = 30;
 export const AGENT_DEFAULT_REVIEWER_INTERVAL = 60;
-export const AGENT_DEFAULT_RUN_TIMEOUT = 300;
+/**
+ * Wall-clock bound on a single agent run, in seconds.
+ *
+ * This is the ONLY bound now that step caps are off, so it needs real headroom —
+ * implementing a ticket, running tests and pushing can legitimately take the
+ * better part of an hour. Exceeding AGENT_DEFAULT_WORKER_INTERVAL is safe: the
+ * daemon loop is sequential (run, then sleep) and a global file lock serialises
+ * runs across projects, so a long run delays the next tick rather than
+ * overlapping with it.
+ */
+export const AGENT_DEFAULT_RUN_TIMEOUT = 3600;
 export const AGENT_DEFAULT_SERVE_PORT_BASE = 4096;
 export const AGENT_DEFAULT_DISCORD_CHANNEL_SUFFIX = "dev";
 
