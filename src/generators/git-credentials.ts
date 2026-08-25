@@ -71,10 +71,21 @@ export function generateGitCredentials(
   }
 
   // ── Per-project credentials ────────────────────────────────────
+  //
+  // A project only gets its OWN credential file when it has a PAT that differs
+  // from the default. Projects on `githubPat: "default"` (or with none) fall
+  // through to the fallback helper declared above.
+  //
+  // Previously every project got a copy regardless, so the same classic PAT was
+  // written to nine separate files on disk. That is pure secret sprawl: it
+  // widened the blast radius of a leak without providing any isolation, since
+  // every copy carried identical scope. One token, one file.
   for (const proj of projects) {
     const pat = proj.githubPat === "default" ? defaultPat : proj.githubPat;
     const workspacePath = `${CONTAINER_WORKSPACE}/${proj.name}/`;
-    if (pat) {
+    const hasDistinctPat = Boolean(pat) && pat !== defaultPat;
+
+    if (hasDistinctPat) {
       // Project has a PAT — use HTTPS credential store
       // Write credential file
       const credFile = path.join(credDir, proj.name);
@@ -118,8 +129,12 @@ export function generateGitCredentials(
       gitconfigLines.push(`[includeIf "gitdir:${workspacePath}"]`);
       gitconfigLines.push(`\tpath = ${containerCredPath(proj.name)}.gitconfig`);
       gitconfigLines.push("");
-    } else if (ssh) {
-      // No PAT for this project — use SSH URL rewriting
+    } else if (!pat && ssh) {
+      // No PAT at all for this project — use SSH URL rewriting.
+      //
+      // Note the `!pat` guard: a project on `githubPat: "default"` DOES have a
+      // usable credential (the fallback helper), so it must not be rewritten to
+      // SSH here. Only genuinely PAT-less projects fall through to SSH.
       const projGitconfig = path.join(credDir, `${proj.name}.gitconfig`);
       const projGitconfigContent = [
         `# SSH auth for project: ${proj.name} (no PAT configured)`,
@@ -136,6 +151,33 @@ export function generateGitCredentials(
       gitconfigLines.push(`[includeIf "gitdir:${workspacePath}"]`);
       gitconfigLines.push(`\tpath = ${containerCredPath(proj.name)}.gitconfig`);
       gitconfigLines.push("");
+    }
+    // else: project uses the default PAT — no per-project files, no includeIf.
+    // Git falls through to the fallback `store --file=.../default` helper.
+  }
+
+  // ── Remove stale per-project files ─────────────────────────────
+  //
+  // Files here contain live tokens, so anything no longer referenced by the
+  // gitconfig above must be deleted rather than left lying around. This also
+  // clears out manual edits: a `<project>.gitconfig.disabled` left behind by
+  // someone debugging auth silently breaks routing, because git ignores a
+  // missing includeIf path and falls back to the default credential without
+  // warning — which is exactly how lovable-orphan ended up authenticating as
+  // the wrong account.
+  const expected = new Set<string>(["default", "gitconfig.sandbox"]);
+  for (const proj of projects) {
+    const pat = proj.githubPat === "default" ? defaultPat : proj.githubPat;
+    if (pat && pat !== defaultPat) {
+      expected.add(proj.name);
+      expected.add(`${proj.name}.gitconfig`);
+    } else if (!pat && ssh) {
+      expected.add(`${proj.name}.gitconfig`);
+    }
+  }
+  for (const entry of fs.readdirSync(credDir)) {
+    if (!expected.has(entry)) {
+      fs.rmSync(path.join(credDir, entry), { force: true });
     }
   }
 

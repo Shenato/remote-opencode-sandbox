@@ -133,6 +133,35 @@ export function generateEntrypoint(instance: ResolvedInstance): string {
   lines.push(`fi`);
   lines.push(``);
 
+  // ── OpenCode config: read-only dir mount -> writable copy ────────
+  // Same shape as git credentials above, and for the same reason: a single-file
+  // bind mount is cached by inode by Docker Desktop's file sharing and does not
+  // pick up a rewrite, so the container served a stale opencode.docker.json for
+  // days. Copying out of a mounted DIRECTORY sidesteps that entirely.
+  //
+  // Falls back to the copy baked into the image at build time, so a missing or
+  // corrupt mount degrades to "slightly old config" rather than opencode
+  // refusing to start with a JSON parse error.
+  lines.push(`# ── OpenCode config (read-only dir mount -> writable copy) ──`);
+  lines.push(`OC_CFG_SRC="$HOME/.sandbox/opencode-config-src/opencode.docker.json"`);
+  lines.push(`OC_CFG_DST="$HOME/.sandbox/opencode.docker.json"`);
+  lines.push(`OC_CFG_BAKED="$HOME/.config/opencode/opencode.json"`);
+  lines.push(`mkdir -p "$HOME/.sandbox"`);
+  lines.push(`if [ -f "$OC_CFG_SRC" ] && python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$OC_CFG_SRC" >/dev/null 2>&1; then`);
+  lines.push(`  cp -f "$OC_CFG_SRC" "$OC_CFG_DST"`);
+  lines.push(`  log "preflight" "OpenCode config copied from mount"`);
+  lines.push(`elif [ -f "$OC_CFG_BAKED" ]; then`);
+  lines.push(`  cp -f "$OC_CFG_BAKED" "$OC_CFG_DST"`);
+  lines.push(
+    `  log "preflight" "WARNING: opencode config mount missing/invalid — using image-baked copy"`,
+  );
+  lines.push(`else`);
+  lines.push(
+    `  log "preflight" "WARNING: no opencode config available at $OC_CFG_DST"`,
+  );
+  lines.push(`fi`);
+  lines.push(``);
+
   // ── Network readiness ────────────────────────────────────────────
   // Docker can start the container before its DNS resolver is answering.
   // Without this wait, `ssh-keyscan` and every `git clone` below fail with

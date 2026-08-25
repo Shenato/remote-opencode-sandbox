@@ -109,8 +109,27 @@ export function buildInstance(instanceName: string): {
     encoding: "utf-8",
     mode: 0o755,
   });
+  // Written twice, on purpose:
+  //
+  //  - top level, because the Dockerfile COPYs it into the image as a fallback
+  //    and the build context is this directory.
+  //  - inside opencode-config/, because that DIRECTORY is what compose mounts.
+  //
+  // A single-file bind mount cannot be used here. Docker Desktop's file-sharing
+  // layer caches single-file mounts by inode and does not notice a rewrite, so
+  // the container kept serving a week-old config (same inode, stale contents)
+  // while the host file was current. Directory mounts do propagate correctly —
+  // the git-credentials mount has always used that shape. The entrypoint copies
+  // from the mounted directory to the path OPENCODE_CONFIG points at.
   fs.writeFileSync(
     path.join(genDir, "opencode.docker.json"),
+    opencodeConfig,
+    "utf-8"
+  );
+  const opencodeConfigDir = path.join(genDir, "opencode-config");
+  fs.mkdirSync(opencodeConfigDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(opencodeConfigDir, "opencode.docker.json"),
     opencodeConfig,
     "utf-8"
   );
